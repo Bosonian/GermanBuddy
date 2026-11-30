@@ -3,13 +3,13 @@
 // Messages in:   { type: 'probe', mode, dtype? }   mode: 'auto' | 'webgpu' | 'webgpu-fp16' | 'wasm'
 //                { type: 'load', mode, dtype? }  dtype: only for tests (?debug&dtype=fp32)
 //                { type: 'phonemize', id, texts, lang }        lang: 'a' (American) | 'b' (British)
-//                { type: 'render', id, phonemes, voice, speed, row, style?, shift? }
+//                { type: 'render', id, phonemes, voice, speed, row, style?, shift?, text?, assemble? }
 //                { type: 'warmup' }   pays the one-off cost of the first request early
-// Messages out:  { type: 'probe', device, dtype, cached, webgpu, previous }
+// Messages out:  { type: 'probe', device, dtype, cached, webgpu, previous, mobile }
 //                { type: 'progress', loaded, total }
 //                { type: 'ready', device, dtype }
 //                { type: 'phonemes', id, phonemes }
-//                { type: 'audio', id, samples, durations, tokens, sampleRate, ms }
+//                { type: 'audio', id, samples?, durations?, assembled?, pcm?, offsets?, method?, problem?, tokens, sampleRate, ms }
 //                { type: 'error', id?, phase: 'load' | 'generate', gpu, message }
 //
 // The app talks to the model directly (tokenizer + model) rather than through
@@ -19,16 +19,20 @@
 import { KokoroTTS, env as kokoroEnv } from 'kokoro-js';
 import { env, Tensor } from '@huggingface/transformers';
 import { textToPhonemes, partToPhonemes, keepKnown } from './phonemes.js';
+import { isMobileDevice, defaultWasmThreads, selectDevice } from './device.js';
+import { checkAudio } from './check-audio.js';
+import { assembleCall, plainClip } from '../flow/assemble.js';
+import { afterEffects } from '../director/styles.js';
+import { toInt16 } from '../reader/audio.js';
 // Serve the ONNX Runtime engine file from our own site instead of the CDN that
 // transformers.js would otherwise use. Vite copies this file into the build.
 import ortWasmUrl from '../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.jsep.wasm?url';
 
 kokoroEnv.wasmPaths = { wasm: ortWasmUrl };
-// Use up to 4 CPU cores (the library default is half of them, which measured
-// clearly slower; on a 4-core machine 2 / 3 / 4 / 6 threads measured
-// 11.4 / 8.4 / 7.0 / 10.2 s for the same text). Only takes effect when the
-// page is cross-origin isolated.
-env.backends.onnx.wasm.numThreads = Math.max(1, Math.min(4, navigator.hardwareConcurrency || 1));
+// Desktop: up to 4 CPU cores (measured optimal on a 4-core laptop).
+// Mobile: half the cores, capped at 3, leaving big cores free for the browser
+// UI and audio playback. Only takes effect when cross-origin isolated.
+env.backends.onnx.wasm.numThreads = defaultWasmThreads(self.navigator);
 
 // Same network as the original Kokoro export, plus a "durations" output
 // (how long each phoneme is spoken), which gives exact sentence boundaries.
@@ -51,15 +55,16 @@ const voices = new Map(); // voice name -> Float32Array of 510 rows x 256 number
 // sentences with the previous export.)
 async function choosePlan(mode = 'auto', forced = null) {
   if (plan) return plan;
+  const mobile = isMobileDevice(self.navigator);
   let webgpu = false;
   try {
     webgpu = Boolean(self.navigator?.gpu && (await navigator.gpu.requestAdapter()));
   } catch {
     /* no WebGPU */
   }
-  const device = webgpu && mode !== 'wasm' ? 'webgpu' : 'wasm';
+  const device = selectDevice({ mode, webgpu, mobile });
   const dtype = forced || (device === 'wasm' ? 'uint8' : mode === 'webgpu-fp16' ? 'fp16' : 'fp32');
-  plan = { device, dtype, cached: await isCached(MODEL_ID, dtype), webgpu, previous: await hasPrevious() };
+  plan = { device, dtype, cached: await isCached(MODEL_ID, dtype), webgpu, previous: await hasPrevious(), mobile };
   return plan;
 }
 
@@ -146,7 +151,7 @@ function styleVector(pack, r, style, shift) {
   return vector;
 }
 
-async function render({ id, phonemes, voice, speed = 1, row, style = null, shift = null }) {
+async function render({ id, phonemes, voice, speed = 1, row, style = null, shift = null, text = '', assemble = null }) {
   const pack = await voicePack(voice);
   const started = performance.now();
   const { input_ids } = tts.tokenizer(phonemes, { truncation: true });
@@ -157,9 +162,41 @@ async function render({ id, phonemes, voice, speed = 1, row, style = null, shift
     style: new Tensor('float32', styleVector(pack, r, style, shift), [1, 256]),
     speed: new Tensor('float32', [speed], [1]),
   });
-  const samples = new Float32Array(output.waveform.data);
+  const ms = performance.now() - started;
+  const rawSamples = output.waveform.data;
   const durations = output.durations ? Float32Array.from(output.durations.data, Number) : null;
-  const message = { type: 'audio', id, samples, durations, tokens, sampleRate: 24000, ms: performance.now() - started };
+  if (assemble) {
+    // Run GPU sanity check, style effects, sentence cutting, pauses and 16-bit
+    // conversion inside the worker so the main UI thread stays completely free
+    // and only a compact Int16Array is transferred back.
+    const problem = plan?.device === 'webgpu' ? checkAudio(rawSamples, 24000, text, speed) : '';
+    if (problem) {
+      postMessage({ type: 'audio', id, assembled: true, pcm: null, offsets: null, method: 'broken', problem, tokens, sampleRate: 24000, ms });
+      return;
+    }
+    const styled = assemble.effects ? afterEffects(rawSamples, assemble.effects) : rawSamples;
+    const built = assemble.plain
+      ? plainClip(styled, assemble.pauses[0], assemble.seed)
+      : assembleCall({
+          audio: styled,
+          durations,
+          members: assemble.members,
+          lookahead: assemble.lookahead,
+          pauses: assemble.pauses,
+          joinedInside: assemble.joinedInside,
+          fadeIn: assemble.fadeIn,
+          seed: assemble.seed,
+        });
+    if (!built) {
+      postMessage({ type: 'audio', id, assembled: true, pcm: null, offsets: null, method: 'failed', problem: '', tokens, sampleRate: 24000, ms });
+      return;
+    }
+    const pcm = toInt16(built.samples);
+    postMessage({ type: 'audio', id, assembled: true, pcm, offsets: built.offsets, method: built.method, problem: '', tokens, sampleRate: 24000, ms }, [pcm.buffer]);
+    return;
+  }
+  const samples = new Float32Array(rawSamples);
+  const message = { type: 'audio', id, samples, durations, tokens, sampleRate: 24000, ms };
   postMessage(message, [samples.buffer, ...(durations ? [durations.buffer] : [])]);
 }
 

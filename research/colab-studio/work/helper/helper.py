@@ -120,16 +120,20 @@ class Conn:
             return bool(r.get("ok")), str(r.get("out", ""))
 
 # ---------- today's use ----------
+_ledger_lock = threading.RLock()
 def ledger():
-    try: d = json.load(open(LEDGER))
-    except Exception: d = {}
+    with _ledger_lock:
+        try:
+            with open(LEDGER) as f: d = json.load(f)
+        except Exception: d = {}
     return d if d.get("day") == time.strftime("%Y-%m-%d") else {"day": time.strftime("%Y-%m-%d"), "minutes": 0.0, "lines": 0, "starts": 0}
-_ledger_lock = threading.Lock()
 def ledger_add(**kw):
     with _ledger_lock:
         d = ledger()
         for k, v in kw.items(): d[k] = round(d.get(k, 0) + v, 2)
-        with open(LEDGER, "w") as f: json.dump(d, f)
+        tmp = LEDGER + ".tmp"
+        with open(tmp, "w") as f: json.dump(d, f)
+        os.replace(tmp, LEDGER)
         return d
 
 # ---------- the machine ----------
@@ -180,7 +184,8 @@ class Machine:
             ok, out = on_machine("import subprocess\nsubprocess.Popen('nohup python /content/studio_helper.py > /content/run.log 2>&1 &', shell=True)\nprint('STARTED')")
             self._step("waiting for the cell")
             if not ok or "STARTED" not in out: raise RuntimeError("cell: " + out[-300:])
-            wait = ("import os,time\nfor _ in range(40):\n    if os.path.exists('/content/studio/status/ready.json'): break\n    time.sleep(0.5)\n"
+            wait = ("import os,time\nfor _ in range(100):\n    if os.path.exists('/content/studio/status/ready.json'): break\n"
+                    "    if os.path.exists('/content/run.log') and 'Traceback' in open('/content/run.log', errors='ignore').read(): break\n    time.sleep(0.5)\n"
                     "print('HSREADY' if os.path.exists('/content/studio/status/ready.json') else 'HSWAIT')\n"
                     "import subprocess; print(subprocess.run('tail -c 300 /content/run.log', shell=True, capture_output=True, text=True).stdout[-300:])")
             t0 = time.time()
@@ -224,10 +229,10 @@ class Machine:
         code = ("import json,os,time,base64\nD='/content/studio'\nj=json.loads(" + repr(json.dumps(j)) + ")\n"
                 "p=f\"{D}/jobs/{j['id']}.json\"; r=f\"{D}/audio/{j['id']}.json\"\n"
                 "if not os.path.exists(r) and not os.path.exists(p): open(p+'.tmp','w').write(json.dumps(j)); os.replace(p+'.tmp',p)\n"
-                "for _ in range(350):\n    if os.path.exists(r): break\n    time.sleep(0.1)\n"
+                "for _ in range(1150):\n    if os.path.exists(r): break\n    time.sleep(0.03)\n"
                 "out={'rec':None,'wav':None}\n"
-                "if os.path.exists(r):\n    time.sleep(0.05); out['rec']=json.load(open(r)); w=f\"{D}/audio/{j['id']}.wav\"\n"
-                "    if os.path.exists(w): out['wav']=base64.b64encode(open(w,'rb').read()).decode()\n"
+                "if os.path.exists(r):\n    with open(r) as f: out['rec']=json.load(f)\n    w=f\"{D}/audio/{j['id']}.wav\"\n"
+                "    if os.path.exists(w):\n        with open(w,'rb') as f: out['wav']=base64.b64encode(f.read()).decode()\n"
                 "print('HSRESULT'+json.dumps(out))")
         with self.line_lock:
             if self.state != "ready": return None, dict(error=f"not ready ({self.state})")
@@ -242,9 +247,10 @@ class Machine:
                 m = re.search(r"HSRESULT(\{.*\})", out or "")
                 if m: break
                 log(f"line {j['id']}: attempt {attempt} got no answer ({str(out)[-80:]})")
-        if m and json.loads(m.group(1))["rec"]: self.last_work = time.time()   # only real work keeps the machine
         if not m: return None, dict(error="no answer from the machine", detail=out[-200:])
-        res = json.loads(m.group(1)); rec = res["rec"] or dict(error="no result in 35 s")
+        res = json.loads(m.group(1))
+        if res["rec"]: self.last_work = time.time()   # only real work keeps the machine
+        rec = res["rec"] or dict(error="no result in 35 s")
         rec["helper_s"] = round(time.time() - t, 2); self.lines += 1; ledger_add(lines=1)
         return (base64.b64decode(res["wav"]) if res["wav"] else None), rec
     def watch(self):

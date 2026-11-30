@@ -17,6 +17,7 @@ test('classifyUrl: a table of what people paste', () => {
     ['https://example.com/a?utm_campaign=only', 'page', 'https://example.com/a'],
     ['https://example.com/paper.pdf', 'pdf'],
     ['https://example.com/files/Report.PDF?dl=1', 'pdf'],
+    ['https://example.com/books/novel.epub', 'epub'],
     ['https://www.youtube.com/watch?v=abc', 'video'],
     ['https://youtu.be/abc', 'video'],
     ['https://m.youtube.com/watch?v=abc', 'video'],
@@ -58,6 +59,7 @@ test('classifyUrl: a table of what people paste', () => {
 
 test('messages tell the person what to do instead', () => {
   assert.match(classifyUrl('https://example.com/a.pdf').message, /Open PDF/);
+  assert.match(classifyUrl('https://example.com/a.epub').message, /Open EPUB/);
   assert.match(classifyUrl('https://docs.google.com/document/d/1/edit').message, /File > Download/);
   assert.match(classifyUrl('https://docs.google.com/document/d/1/edit').message, /paste/);
   assert.match(classifyUrl('https://x.com/a').message, /copy it and paste it here/);

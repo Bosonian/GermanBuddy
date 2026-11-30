@@ -7,6 +7,16 @@ import { speedFactor } from './reader/schedule.js';
 import { VOICE_GROUPS, ALL_VOICES, DEFAULT_VOICE, voiceLabel, voiceName } from './voices.js';
 import { createWaitRing } from './ui/ring.js';
 import { isRepeatTap } from './ui/wait.js';
+import {
+  buildCharSuffix,
+  estimateRemainingSeconds,
+  formatTimeLeft,
+  sentenceIndexFromRatio,
+  detectChapters,
+  currentChapterIndex,
+  createSleepTimer,
+} from './ui/ux.js';
+import { createSessionStore } from './ui/session.js';
 import { Studio, parseLink } from './studio/studio.js';
 
 const $ = (id) => document.getElementById(id);
@@ -21,8 +31,11 @@ const ui = {
   text: $('text'),
   wordCount: $('word-count'),
   reading: $('reading'),
+  chapterSelect: $('chapter-select'),
   editButton: $('edit-button'),
   clearButton: $('clear-button'),
+  player: document.querySelector('.player'),
+  follow: $('follow-button'),
   bar: $('progress-bar'),
   barReady: $('bar-ready'),
   barPlayed: $('bar-played'),
@@ -39,10 +52,16 @@ const ui = {
   settingsRow: $('settings'),
   tempo: $('tempo'),
   tempoValue: $('tempo-value'),
+  tempoPresets: $('tempo-presets'),
   voice: $('voice'),
+  sleepTimer: $('sleep-timer'),
+  sleepValue: $('sleep-value'),
   download: $('download-button'),
   downloadText: $('download-text'),
   mode: $('mode'),
+  wakeLockField: $('wake-lock-field'),
+  wakeLock: $('wake-lock'),
+  wakeLockHelp: $('wake-lock-help'),
   expressive: $('expressive'),
   studio: $('studio'),
   studioSetup: $('studio-setup'),
@@ -346,9 +365,75 @@ engine.onFallback = (reason) => {
 // ---- text box and reading view ---------------------------------------------
 
 let loadedText = null; // the text the reader currently holds
+let sentenceEls = []; // cached <span class="sentence"> elements for O(1) highlight updates
+let docMeta = { title: '', headings: [] };
+let pendingSourceMeta = null;
+let charSuffix = null; // cumulative char suffix sums for O(1) remaining time
+let chapters = []; // [{ title, index }] for chapter jump dropdown
+let lastSentencePara = null;
+const sessionStore = createSessionStore();
+let saveSessionTimer = null;
+
+function scheduleSessionSave(immediate = false) {
+  if (!sessionStore || !loadedText || !reader.sentences.length) return;
+  clearTimeout(saveSessionTimer);
+  const saveNow = () => {
+    sessionStore.save({
+      text: loadedText,
+      title: docMeta.title,
+      headings: docMeta.headings,
+      current: reader.current,
+      total: reader.sentences.length,
+    });
+  };
+  if (immediate) saveNow();
+  else saveSessionTimer = setTimeout(saveNow, 1500);
+}
+
+function renderChapters() {
+  ui.chapterSelect.replaceChildren();
+  if (chapters.length < 2) {
+    ui.chapterSelect.hidden = true;
+    return;
+  }
+  for (const ch of chapters) ui.chapterSelect.append(new Option(ch.title, String(ch.index)));
+  ui.chapterSelect.hidden = false;
+  updateChapterSelect();
+}
+
+function updateChapterSelect() {
+  if (chapters.length < 2) return;
+  const idx = currentChapterIndex(chapters, reader.current);
+  const val = String(chapters[Math.max(0, idx)].index);
+  if (ui.chapterSelect.value !== val) ui.chapterSelect.value = val;
+}
+
+ui.chapterSelect.addEventListener('change', () => {
+  const target = Number(ui.chapterSelect.value);
+  if (!Number.isFinite(target)) return;
+  userScrolledAway = false;
+  ui.follow.hidden = true;
+  if (ui.reading.hidden) showReading();
+  reader.jumpTo(target);
+});
+
+function countWords(s) {
+  let count = 0;
+  let inWord = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    const space = c <= 32 || c === 160 || (c >= 0x2000 && c <= 0x200b) || c === 0x3000 || c === 0xfeff;
+    if (space) inWord = false;
+    else if (!inWord) {
+      inWord = true;
+      count++;
+    }
+  }
+  return count;
+}
 
 function updateWordCount() {
-  const words = ui.text.value.trim().split(/\s+/).filter(Boolean).length;
+  const words = countWords(ui.text.value);
   ui.wordCount.textContent = words ? `${words.toLocaleString()} word${words === 1 ? '' : 's'}` : '';
 }
 
@@ -359,11 +444,18 @@ function loadText() {
   // A long first sentence is split so the voice can start sooner.
   const sentences = splitOpening(splitText(text));
   if (!sentences.length) return false;
+  docMeta = pendingSourceMeta ?? { title: '', headings: [] };
+  pendingSourceMeta = null;
+  charSuffix = buildCharSuffix(sentences);
+  chapters = detectChapters(sentences, docMeta.headings);
+  lastSentencePara = sentences[0]?.para ?? null;
   renderReading(sentences);
+  renderChapters();
   reader.load(sentences);
   loadedText = text;
+  scheduleSessionSave();
   if (navigator.mediaSession) {
-    navigator.mediaSession.metadata = new MediaMetadata({ title: sentences[0].text.slice(0, 80), artist: 'Hearshot' });
+    navigator.mediaSession.metadata = new MediaMetadata({ title: docMeta.title || sentences[0].text.slice(0, 80), artist: 'Hearshot' });
   }
   return true;
 }
@@ -378,6 +470,7 @@ function showReading() {
 
 function renderReading(sentences) {
   const fragment = document.createDocumentFragment();
+  sentenceEls = new Array(sentences.length);
   let paragraph = null;
   sentences.forEach((s, i) => {
     if (!paragraph || sentences[i - 1].para !== s.para) {
@@ -388,8 +481,10 @@ function renderReading(sentences) {
     span.className = 'sentence';
     span.dataset.index = i;
     span.textContent = s.text;
+    sentenceEls[i] = span;
     paragraph.append(span, ' ');
   });
+  highlighted = null;
   ui.reading.replaceChildren(fragment);
 }
 
@@ -418,6 +513,19 @@ ui.editButton.addEventListener('click', showEditor);
 ui.clearButton.addEventListener('click', () => {
   reader.load([]);
   loadedText = null;
+  docMeta = { title: '', headings: [] };
+  pendingSourceMeta = null;
+  charSuffix = null;
+  chapters = [];
+  lastSentencePara = null;
+  sentenceEls = [];
+  highlighted = null;
+  userScrolledAway = false;
+  ui.follow.hidden = true;
+  ui.chapterSelect.hidden = true;
+  ui.chapterSelect.replaceChildren();
+  clearTimeout(saveSessionTimer);
+  sessionStore?.clear();
   ui.text.value = '';
   updateWordCount();
   ui.reading.replaceChildren();
@@ -426,7 +534,11 @@ ui.clearButton.addEventListener('click', () => {
 });
 ui.reading.addEventListener('click', (event) => {
   const span = event.target.closest('.sentence');
-  if (span) reader.jumpTo(Number(span.dataset.index), { play: true });
+  if (span) {
+    userScrolledAway = false;
+    ui.follow.hidden = true;
+    reader.jumpTo(Number(span.dataset.index), { play: true });
+  }
 });
 
 // ==== Sources: text from elsewhere into the text box ========================
@@ -435,7 +547,7 @@ ui.reading.addEventListener('click', (event) => {
  * Puts text from a source (a PDF or a link) into the text box and takes
  * exactly the path of a paste: word count, splitter and reader all update.
  */
-function putSourceText(text) {
+function putSourceText(text, meta = null) {
   if (!ui.reading.hidden) {
     // Back to the text box, as "Edit text" does, but without focusing it (that would open a phone's keyboard).
     reader.pause();
@@ -443,6 +555,7 @@ function putSourceText(text) {
     ui.text.hidden = false;
     ui.editButton.hidden = true;
   }
+  pendingSourceMeta = meta;
   ui.text.value = text;
   ui.text.scrollTop = 0;
   ui.text.dispatchEvent(new InputEvent('input', { inputType: 'insertFromPaste' }));
@@ -471,6 +584,7 @@ function askToReplace(what, { onReplace, onKeep }) {
 // source works at a time: each new one gets the next number, and older ones stop.
 const sourceUi = { status: $('source-status'), statusText: $('source-status-text'), cancel: $('source-cancel') };
 let sourceRun = 0;
+let activeSource = null; // 'pdf' | 'epub' | 'link' | null
 
 // ---- Open PDF (src/pdf/) ----
 // The PDF code and its 5 MB reader are fetched only when a PDF is opened.
@@ -488,7 +602,10 @@ const pdfDeps = {
 let pdfCode = null;
 async function openPdfFile(file) {
   const run = ++sourceRun;
+  activeSource = 'pdf';
   cancelLink(); // only one source at a time
+  await stopEpubQuietly();
+  if (run !== sourceRun) return;
   let code;
   try {
     code = await (pdfCode ??= import('./pdf/open-pdf.js'));
@@ -497,7 +614,7 @@ async function openPdfFile(file) {
     if (run === sourceRun) showMessage('The PDF reader could not be loaded. Please check the internet connection and try again.');
     return;
   }
-  if (run === sourceRun) code.openPdf(file, pdfDeps); // (unless a link was asked for meanwhile)
+  if (run === sourceRun) code.openPdf(file, pdfDeps); // (unless another source was asked for meanwhile)
 }
 pdfUi.button.addEventListener('click', () => pdfUi.file.click());
 pdfUi.file.addEventListener('change', () => {
@@ -505,7 +622,7 @@ pdfUi.file.addEventListener('change', () => {
   pdfUi.file.value = ''; // so the same file can be chosen again
   if (file) openPdfFile(file);
 });
-/** A link is starting: a PDF being read (or its pending question) is dropped without a word. */
+/** Another source is starting: a PDF being read (or its pending question) is dropped without a word. */
 async function stopPdfQuietly() {
   try {
     (await pdfCode)?.stopPdfQuietly(pdfDeps);
@@ -513,11 +630,73 @@ async function stopPdfQuietly() {
     /* the PDF code never loaded, so no PDF is being read */
   }
 }
+// ---- end of Open PDF ----
+
+// ---- Open EPUB (src/epub/) ----
+// The EPUB code and fflate (~8 KB gzipped) are fetched only when an EPUB is opened or dropped.
+const epubUi = { button: $('epub-button'), file: $('epub-file') };
+const epubDeps = {
+  status: sourceUi.status,
+  statusText: sourceUi.statusText,
+  focusAfter: epubUi.button,
+  showMessage,
+  hideMessage,
+  askToReplace,
+  hasText: () => ui.text.value.trim() !== '',
+  putText: putSourceText,
+};
+let epubCode = null;
+async function openEpubFile(file) {
+  const run = ++sourceRun;
+  activeSource = 'epub';
+  cancelLink(); // only one source at a time
+  await stopPdfQuietly();
+  if (run !== sourceRun) return;
+  let code;
+  try {
+    code = await (epubCode ??= import('./epub/open-epub.js'));
+  } catch {
+    epubCode = null; // try loading again next time
+    if (run === sourceRun) showMessage('The EPUB reader could not be loaded. Please check the internet connection and try again.');
+    return;
+  }
+  if (run === sourceRun) code.openEpub(file, epubDeps);
+}
+epubUi.button.addEventListener('click', () => epubUi.file.click());
+epubUi.file.addEventListener('change', () => {
+  const file = epubUi.file.files[0];
+  epubUi.file.value = ''; // so the same file can be chosen again
+  if (file) openEpubFile(file);
+});
+/** Another source is starting: an EPUB being read (or its pending question) is dropped without a word. */
+async function stopEpubQuietly() {
+  try {
+    (await epubCode)?.stopEpubQuietly(epubDeps);
+  } catch {
+    /* the EPUB code never loaded, so no EPUB is being read */
+  }
+}
+// ---- end of Open EPUB ----
+
 sourceUi.cancel.addEventListener('click', async () => {
   if (linkRun !== null) stopLink();
+  else if (activeSource === 'epub') (await epubCode)?.stopEpub(epubDeps);
   else (await pdfCode)?.stopPdf(pdfDeps);
 });
 // A file dropped onto the text box is opened (otherwise the browser would leave the page to show it).
+// Routes EPUBs to the EPUB reader and PDFs (or unknown files) to the PDF reader.
+async function openDroppedFile(file) {
+  const isEpubName = /\.epub$/i.test(file.name || '') || file.type === 'application/epub+zip';
+  if (isEpubName) return openEpubFile(file);
+  try {
+    const head = new Uint8Array(await file.slice(0, 128).arrayBuffer());
+    const isZip = head.length >= 4 && head[0] === 0x50 && head[1] === 0x4b && (head[2] === 0x03 || head[2] === 0x05);
+    if (isZip && new TextDecoder('latin1').decode(head).includes('application/epub+zip')) return openEpubFile(file);
+  } catch {
+    /* fall through to PDF reader */
+  }
+  return openPdfFile(file);
+}
 const dragsFiles = (event) => Array.from(event.dataTransfer?.types ?? []).includes('Files');
 ui.text.addEventListener('dragover', (event) => {
   if (!dragsFiles(event)) return;
@@ -530,9 +709,8 @@ ui.text.addEventListener('drop', (event) => {
   if (!dragsFiles(event)) return;
   event.preventDefault();
   const file = event.dataTransfer.files[0];
-  if (file) openPdfFile(file);
+  if (file) openDroppedFile(file);
 });
-// ---- end of Open PDF ----
 
 // ---- Read a link (src/link/) ----
 // Your own helper server (the address and key in the studio link, Settings)
@@ -587,10 +765,11 @@ function stopLink() {
 
 async function readLinkFrom(input) {
   const run = ++sourceRun;
+  activeSource = 'link';
   linkRun = run;
   const current = () => linkRun === run;
   hideMessage();
-  await stopPdfQuietly(); // only one source at a time
+  await Promise.all([stopPdfQuietly(), stopEpubQuietly()]); // only one source at a time
   if (!current()) return;
   showLinkStatus(LINK_TEXT.fetching);
   let code;
@@ -638,7 +817,7 @@ function placeLink(result, run) {
   linkRun = null;
   linkUi.url.value = '';
   closeLinkForm();
-  putSourceText(result.text);
+  putSourceText(result.text, { title: result.title || '', headings: result.headings || [] });
   showMessage(linkSummary(result), { info: true });
 }
 
@@ -767,21 +946,80 @@ if (navigator.mediaSession) {
   }
 }
 
-// ---- tempo and voice -------------------------------------------------------
+// ---- tempo, voice, sleep timer and wake lock -------------------------------
+
+const sleepTimer = createSleepTimer({
+  onTick(text) {
+    setText(ui.sleepValue, text);
+    updateMoreText();
+  },
+  onExpire() {
+    ui.sleepTimer.value = 'off';
+    reader.pause();
+    showMessage('Sleep timer ended — playback paused.', { info: true });
+  },
+});
+
+ui.sleepTimer.addEventListener('change', () => sleepTimer.set(ui.sleepTimer.value));
 
 function updateMoreText() {
-  ui.moreText.textContent = `${voiceName(ui.voice.value)} · ${reader.tempo.toFixed(2)}×`;
+  const sleep = sleepTimer.label();
+  ui.moreText.textContent = `${voiceName(ui.voice.value)} · ${reader.tempo.toFixed(2)}×${sleep ? ` · ${sleep}` : ''}`;
 }
 
 function setTempo(value) {
   const tempo = Math.min(2.5, Math.max(0.5, Number(value) || 1));
   ui.tempo.value = tempo;
   ui.tempoValue.textContent = `${tempo.toFixed(2)}×`;
+  for (const chip of ui.tempoPresets.querySelectorAll('.chip')) {
+    chip.setAttribute('aria-pressed', String(Math.abs(Number(chip.dataset.tempo) - tempo) < 0.001));
+  }
   reader.setTempo(tempo);
   settings.set('tempo', tempo);
   updateMoreText();
+  if (reader.sentences.length) updateProgress();
 }
 ui.tempo.addEventListener('input', () => setTempo(ui.tempo.value));
+ui.tempoPresets.addEventListener('click', (event) => {
+  const chip = event.target.closest('.chip[data-tempo]');
+  if (chip) setTempo(chip.dataset.tempo);
+});
+
+// Screen Wake Lock: keeps a phone awake while playing so the browser does not
+// stall background audio when the screen locks. Shown only where supported.
+let wakeLockSentinel = null;
+const wakeLockSupported = typeof navigator !== 'undefined' && 'wakeLock' in navigator;
+if (wakeLockSupported) {
+  ui.wakeLockField.hidden = ui.wakeLockHelp.hidden = false;
+  ui.wakeLock.checked = settings.get('wakeLock', 'on') !== 'off';
+  ui.wakeLock.addEventListener('change', () => {
+    settings.set('wakeLock', ui.wakeLock.checked ? 'on' : 'off');
+    syncWakeLock();
+  });
+}
+async function syncWakeLock() {
+  if (!wakeLockSupported) return;
+  const want = ui.wakeLock.checked && (reader.state === 'playing' || reader.state === 'waiting') && document.visibilityState === 'visible';
+  if (want && !wakeLockSentinel) {
+    try {
+      wakeLockSentinel = await navigator.wakeLock.request('screen');
+      wakeLockSentinel.addEventListener('release', () => (wakeLockSentinel = null));
+    } catch {
+      /* battery saver or browser policy declined wake lock */
+    }
+  } else if (!want && wakeLockSentinel) {
+    try {
+      await wakeLockSentinel.release();
+    } catch {
+      /* already released */
+    }
+    wakeLockSentinel = null;
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  syncWakeLock();
+  if (document.visibilityState === 'hidden') scheduleSessionSave(true);
+});
 
 for (const group of VOICE_GROUPS) {
   const optgroup = document.createElement('optgroup');
@@ -916,6 +1154,13 @@ function fileSpeed() {
 }
 
 ui.download.addEventListener('click', () => {
+  if (!reader.complete) {
+    if (reader.buffered && !reader.prepareAll && !studioOnly) {
+      startModel();
+      reader.prepareFull();
+    }
+    return;
+  }
   const wav = reader.toWav();
   if (!wav) return;
   const name = (loadedText ?? '').trim().split(/\s+/).slice(0, 5).join(' ').replace(/[^\p{L}\p{N} ]/gu, '').trim() || 'reading';
@@ -932,45 +1177,186 @@ ui.download.addEventListener('click', () => {
 // ---- keeping the screen in sync --------------------------------------------
 
 let highlighted = null;
+let lastAriaPct = -1;
+let userScrolledAway = false;
+let programmaticScrollUntil = 0;
+let scrubbing = false;
+let scrubIndex = 0;
+
+function setText(el, text) {
+  if (el.textContent !== text) el.textContent = text;
+}
+
+function scrollToHighlighted() {
+  if (!highlighted) return;
+  const smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  programmaticScrollUntil = performance.now() + (smooth ? 700 : 120);
+  highlighted.scrollIntoView({ block: 'center', behavior: smooth ? 'smooth' : 'auto' });
+}
+
+function syncFollowPill() {
+  if (!highlighted || ui.reading.hidden || reader.state === 'idle') {
+    ui.follow.hidden = true;
+    userScrolledAway = false;
+    return;
+  }
+  const box = highlighted.getBoundingClientRect();
+  const playerTop = ui.player.getBoundingClientRect().top;
+  const above = box.bottom < 0;
+  const below = box.top > playerTop;
+  if (!above && !below) {
+    userScrolledAway = false;
+    ui.follow.hidden = true;
+  } else if (userScrolledAway) {
+    setText(ui.follow, above ? 'Back to playing ↑' : 'Back to playing ↓');
+    ui.follow.hidden = false;
+  }
+}
+
+window.addEventListener(
+  'scroll',
+  () => {
+    if (ui.reading.hidden || !highlighted || reader.state === 'idle') return;
+    if (performance.now() <= programmaticScrollUntil) return;
+    const box = highlighted.getBoundingClientRect();
+    const playerTop = ui.player.getBoundingClientRect().top;
+    if (box.bottom < 0 || box.top > playerTop) userScrolledAway = true;
+    syncFollowPill();
+  },
+  { passive: true },
+);
+
+ui.follow.addEventListener('click', () => {
+  userScrolledAway = false;
+  ui.follow.hidden = true;
+  scrollToHighlighted();
+});
+
+// ---- scrubbable progress bar -----------------------------------------------
+
+function ratioFromPointer(event) {
+  const rect = ui.bar.getBoundingClientRect();
+  if (!rect.width) return 0;
+  return Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+}
+
+function previewScrub(ratio) {
+  const n = reader.sentences.length;
+  if (!n) return;
+  scrubIndex = sentenceIndexFromRatio(ratio, n);
+  ui.barPlayed.style.transform = `scaleX(${ratio})`;
+  const left = formatTimeLeft(estimateRemainingSeconds(charSuffix, scrubIndex, reader.tempo));
+  setText(ui.positionText, `Jump to sentence ${scrubIndex + 1} of ${n}${left ? ` · ${left}` : ''}`);
+}
+
+ui.bar.addEventListener('pointerdown', (event) => {
+  if (!reader.sentences.length) return;
+  scrubbing = true;
+  ui.bar.classList.add('is-scrubbing');
+  ui.bar.setPointerCapture?.(event.pointerId);
+  previewScrub(ratioFromPointer(event));
+});
+ui.bar.addEventListener('pointermove', (event) => {
+  if (!scrubbing) return;
+  previewScrub(ratioFromPointer(event));
+});
+function finishScrub(commit) {
+  if (!scrubbing) return;
+  scrubbing = false;
+  ui.bar.classList.remove('is-scrubbing');
+  if (commit && reader.sentences.length) {
+    userScrolledAway = false;
+    ui.follow.hidden = true;
+    if (ui.reading.hidden) showReading();
+    reader.jumpTo(scrubIndex);
+  } else {
+    updateProgress();
+  }
+}
+ui.bar.addEventListener('pointerup', () => finishScrub(true));
+ui.bar.addEventListener('pointercancel', () => finishScrub(false));
+ui.bar.addEventListener('keydown', (event) => {
+  const n = reader.sentences.length;
+  if (!n) return;
+  let target = null;
+  if (event.key === 'ArrowRight') target = Math.min(n - 1, reader.current + 1);
+  else if (event.key === 'ArrowLeft') target = Math.max(0, reader.current - 1);
+  else if (event.key === 'PageDown') target = Math.min(n - 1, reader.current + 10);
+  else if (event.key === 'PageUp') target = Math.max(0, reader.current - 10);
+  else if (event.key === 'Home') target = 0;
+  else if (event.key === 'End') target = n - 1;
+  if (target === null) return;
+  event.preventDefault();
+  event.stopPropagation();
+  userScrolledAway = false;
+  if (ui.reading.hidden) showReading();
+  reader.jumpTo(target);
+});
 
 function updateHighlight() {
   highlighted?.classList.remove('current');
   highlighted?.removeAttribute('aria-current');
-  highlighted = ui.reading.querySelector(`[data-index="${reader.current}"]`);
-  if (!highlighted || reader.state === 'idle') return;
+  highlighted = sentenceEls[reader.current] ?? null;
+  if (!highlighted || reader.state === 'idle') {
+    ui.follow.hidden = true;
+    userScrolledAway = false;
+    return;
+  }
   highlighted.classList.add('current');
   highlighted.setAttribute('aria-current', 'true');
   const box = highlighted.getBoundingClientRect();
-  const playerTop = document.querySelector('.player').getBoundingClientRect().top;
+  const playerTop = ui.player.getBoundingClientRect().top;
   if (box.top < 0 || box.bottom > playerTop) {
-    const smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches;
-    highlighted.scrollIntoView({ block: 'center', behavior: smooth ? 'smooth' : 'auto' });
+    if (userScrolledAway) syncFollowPill();
+    else scrollToHighlighted();
+  } else {
+    syncFollowPill();
+  }
+}
+
+/** Fast path for 'time' events: GPU-composited scaleX only, zero layout or O(N) scans. */
+function updatePlayedBar() {
+  if (scrubbing) return;
+  const pos = reader.position;
+  ui.barPlayed.style.transform = `scaleX(${pos})`;
+  const pct = Math.round(pos * 100);
+  if (pct !== lastAriaPct) {
+    lastAriaPct = pct;
+    ui.bar.setAttribute('aria-valuenow', pct);
   }
 }
 
 function updateProgress() {
   const n = reader.sentences.length;
   const ready = reader.readyCount;
-  const playedPct = reader.position * 100;
-  ui.barPlayed.style.width = `${playedPct}%`;
-  ui.barReady.style.width = `${n ? (ready / n) * 100 : 0}%`;
-  ui.bar.setAttribute('aria-valuenow', Math.round(playedPct));
+  updatePlayedBar();
+  ui.barReady.style.transform = `scaleX(${n ? ready / n : 0})`;
   if (!n) {
-    ui.positionText.textContent = 'Nothing to read yet';
-    ui.preparedText.textContent = '';
-  } else {
+    setText(ui.positionText, 'Nothing to read yet');
+    setText(ui.preparedText, '');
+  } else if (!scrubbing) {
     const note = reader.switching ? ` · switching to ${voiceName(reader.voice)}…` : '';
-    ui.positionText.textContent = reader.state === 'waiting' ? WAIT_TEXT[ring.phase] ?? WAIT_TEXT.preparing : `Sentence ${reader.current + 1} of ${n}${note}`;
-    ui.preparedText.textContent = reader.complete ? 'All prepared' : `Prepared ${ready} of ${n}`;
+    const left = formatTimeLeft(estimateRemainingSeconds(charSuffix, reader.current, reader.tempo));
+    const leftPart = left ? ` · ${left}` : '';
+    setText(ui.positionText, reader.state === 'waiting' ? WAIT_TEXT[ring.phase] ?? WAIT_TEXT.preparing : `Sentence ${reader.current + 1} of ${n}${leftPart}${note}`);
+    const prepLabel = reader.complete
+      ? 'All prepared'
+      : reader.buffered && !reader.prepareAll
+        ? `Buffered ahead (${ready} of ${n})`
+        : `Prepared ${ready} of ${n}`;
+    setText(ui.preparedText, prepLabel);
   }
   const complete = reader.complete;
   const skipped = studioOnly ? reader.studioSkipped : 0; // sentences the studio could not make
-  ui.download.disabled = !complete || reader.mixedSpeeds || skipped > 0;
-  if (!n) ui.downloadText.textContent = '';
-  else if (complete && reader.mixedSpeeds) ui.downloadText.textContent = 'No file at this tempo with the studio voice';
-  else if (complete && skipped) ui.downloadText.textContent = `No file: the studio could not make ${skipped} sentence${skipped === 1 ? '' : 's'}`;
-  else if (!complete) ui.downloadText.textContent = `Preparing file: ${Math.floor((ready / n) * 100)}%`;
-  else ui.downloadText.textContent = fileSpeed() ? `File plays at about ${fileSpeed()}× speed` : '';
+  const canPrepareFull = n > 0 && !complete && reader.buffered && !reader.prepareAll && !studioOnly && !reader.mixedSpeeds;
+  setText(ui.download, canPrepareFull ? 'Prepare full audio' : 'Download audio');
+  ui.download.disabled = canPrepareFull ? false : !complete || reader.mixedSpeeds || skipped > 0;
+  if (!n) setText(ui.downloadText, '');
+  else if (complete && reader.mixedSpeeds) setText(ui.downloadText, 'No file at this tempo with the studio voice');
+  else if (complete && skipped) setText(ui.downloadText, `No file: the studio could not make ${skipped} sentence${skipped === 1 ? '' : 's'}`);
+  else if (canPrepareFull) setText(ui.downloadText, 'Buffering as you listen');
+  else if (!complete) setText(ui.downloadText, `Preparing file: ${Math.floor((ready / n) * 100)}%`);
+  else setText(ui.downloadText, fileSpeed() ? `File plays at about ${fileSpeed()}× speed` : '');
 }
 
 function updateState() {
@@ -983,14 +1369,23 @@ function updateState() {
   ui.play.setAttribute('aria-label', label);
   ui.play.title = `${label} (space)`;
   if (navigator.mediaSession) navigator.mediaSession.playbackState = active ? 'playing' : 'paused';
+  syncWakeLock();
+  if (reader.state === 'paused') scheduleSessionSave(true);
   updateHighlight();
   updateProgress();
 }
 
 reader.addEventListener('state', updateState);
 reader.addEventListener('sentence', () => {
+  const para = reader.sentences[reader.current]?.para ?? null;
+  if (reader.state === 'playing' && lastSentencePara !== null && para !== null && para !== lastSentencePara) {
+    sleepTimer.onParagraphChange();
+  }
+  lastSentencePara = para;
+  updateChapterSelect();
   updateHighlight();
   updateProgress();
+  scheduleSessionSave();
 });
 reader.addEventListener('generated', () => {
   updateProgress();
@@ -1012,7 +1407,7 @@ async function removePreviousModel() {
     showMessage(`Removed the previous voice model (${Math.round(freed / 1e6)} MB) to free space on this device.`, { info: true });
   }
 }
-reader.addEventListener('time', updateProgress);
+reader.addEventListener('time', updatePlayedBar);
 reader.addEventListener('slow', () => {
   showMessage('This device prepares audio more slowly than it plays. Pause for a moment to let it get ahead, or lower the tempo.', { info: true });
 });
@@ -1021,6 +1416,36 @@ reader.addEventListener('error', ({ detail }) => {
   else showMessage('A sentence couldn’t be read and was skipped.');
 });
 
+// Offers one-tap resume if the browser reloaded mid-reading.
+async function checkResumeSession() {
+  if (!sessionStore || ui.text.value.trim()) return;
+  const saved = await sessionStore.load();
+  if (!saved || ui.text.value.trim()) return;
+  const title = saved.title ? `“${saved.title}”` : 'your last reading';
+  const where = saved.total > 1 ? ` (sentence ${Math.min(saved.current + 1, saved.total)} of ${saved.total})` : '';
+  showMessage(`Resume ${title}${where}?`, {
+    info: true,
+    action: 'Resume',
+    onAction: () => {
+      hideMessage();
+      pendingSourceMeta = { title: saved.title || '', headings: saved.headings || [] };
+      ui.text.value = saved.text;
+      updateWordCount();
+      if (showReading() && saved.current > 0) reader.jumpTo(saved.current);
+    },
+  });
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.className = 'button';
+  dismiss.textContent = 'Dismiss';
+  dismiss.addEventListener('click', () => {
+    hideMessage();
+    sessionStore.clear();
+  });
+  ui.message.append(' ', dismiss);
+}
+
 updateWordCount();
 updateState();
 checkModel();
+checkResumeSession();

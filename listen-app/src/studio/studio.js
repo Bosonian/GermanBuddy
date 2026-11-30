@@ -39,11 +39,13 @@
 // Events: 'change' whenever studio.state or studio.note changed.
 //   state: 'off' | 'unset' | 'idle' | 'starting' | 'ready' | 'error'
 import { studioLine, studioLines, studioVoiceFor, lineId } from './moods.js';
+import { createStudioCache } from './cache.js';
 
 const GAP = 0.12; // seconds of quiet between the parts of a sentence asked for in parts (a clause break)
 const POLL_MS = 3000;
 const LINE_TIMEOUT_MS = 90_000;
-const AHEAD = 40; // sentences ahead of the listener to ask for, at most
+const AHEAD = 40; // sentences ahead of the listener to ask for while listening, at most
+const IDLE_AHEAD = 5; // sentences ahead to warm while idle/paused (saves Colab units on long books)
 const KEEP = 600; // sentences kept in memory for this visit
 const TRIES = 2; // a line that got no answer is asked for once more, then left to the device's voice (not in "Studio only")
 const RETRY_MS = 8000; // after trouble on the way (no network, helper busy): wait, then carry on
@@ -90,11 +92,14 @@ export function parseLink(link) {
 }
 
 export class Studio extends EventTarget {
-  constructor(reader, { fetch: fetchFn = (...a) => fetch(...a), now = () => Date.now() } = {}) {
+  constructor(reader, { fetch: fetchFn = (...a) => fetch(...a), now = () => Date.now(), cache = createStudioCache(), ahead = AHEAD, idleAhead = IDLE_AHEAD } = {}) {
     super();
     this.reader = reader;
     this.fetch = fetchFn;
     this.now = now; // the clock (tests pass their own)
+    this.cache = cache; // optional persistent cache (IndexedDB in the browser)
+    this.ahead = ahead;
+    this.idleAhead = idleAhead;
     this.on = false;
     this.only = false; // "Studio only" (see the top): set by setOnly()
     this.url = '';
@@ -175,7 +180,7 @@ export class Studio extends EventTarget {
     // "Studio only": a line that got no answer while nobody listened is asked for again now.
     if (this.only) this.resting = false;
     if (this.state === 'idle' || this.state === 'error') this.#poll(true);
-    else if (this.only && this.state === 'ready') this.#work();
+    else if (this.state === 'ready') this.#work();
   }
 
   /**
@@ -324,7 +329,8 @@ export class Studio extends EventTarget {
     // only while it really is in the player: while the reader waits for it, it is needed most.
     const active = (reader.state === 'playing' || reader.state === 'paused') && (!this.only || reader.hearsCurrent);
     const from = reader.current + (active ? 1 : 0);
-    for (let i = from; i < Math.min(reader.sentences.length, from + AHEAD); i++) {
+    const limit = this.#listening() ? this.ahead : this.idleAhead;
+    for (let i = from; i < Math.min(reader.sentences.length, from + limit); i++) {
       if (reader.segments[i]?.clip.studio === voice && reader.isFresh(i)) continue;
       const parts = deliveries[i].parts;
       const spoken = parts.map((p) => p.text).join(' ');
@@ -375,6 +381,13 @@ export class Studio extends EventTarget {
         id = job.ids[k];
         const line = job.lines[k];
         let pcm = this.made.get(id);
+        if (!pcm && this.cache) {
+          pcm = await this.cache.get(id).catch(() => null);
+          if (pcm) {
+            this.made.set(id, pcm);
+            if (this.made.size > KEEP) this.made.delete(this.made.keys().next().value);
+          }
+        }
         if (!pcm) {
           const response = await this.#call('/line', { method: 'POST', timeout: LINE_TIMEOUT_MS, body: { id, voice: job.voice, text: line.text, expect: line.expect, kind: 'speech', seed: 1 } });
           if (response.status === 200) pcm = wavSamples(await response.arrayBuffer());
@@ -412,6 +425,7 @@ export class Studio extends EventTarget {
           if (pcm) {
             this.made.set(id, pcm);
             if (this.made.size > KEEP) this.made.delete(this.made.keys().next().value);
+            this.cache?.set(id, pcm).catch(() => {});
           }
         }
         if (!pcm) {

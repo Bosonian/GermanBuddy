@@ -49,6 +49,7 @@ import { chooseStart, planCall, sizeRule, freshAhead, takeoverStart, firstWords,
 import { assembleCall, plainClip, designedPause, sentenceAt, spliceParts } from '../flow/assemble.js';
 import { direct, plainDelivery, styleKey } from '../director/director.js';
 import { styleShift, styledSpeed, afterEffects } from '../director/styles.js';
+import { isMobileDevice } from '../engine/device.js';
 
 const SPEED_SETTLE_MS = 1000; // wait for the tempo slider to rest before re-preparing at a new speed
 // On the graphics chip (WebGPU) one model call occupies the chip until it is
@@ -60,8 +61,16 @@ const SPEED_SETTLE_MS = 1000; // wait for the tempo slider to rest before re-pre
 export const GPU_CAP = 180;
 const GPU_CAP_HIDDEN = 100;
 const GPU_REST_MS = 100; // a short break between calls on the graphics chip
+const GPU_REST_MOBILE_MS = 250; // longer breather on mobile GPUs shared with the UI compositor
 const VISIBLE_SETTLE_MS = 5000;
 const REFILL_SECONDS = 5; // after running dry mid-reading, gather this much before carrying on
+// Sliding look-ahead buffer & memory cap: avoids burning CPU/GPU and RAM
+// synthesizing hours of a long PDF or EPUB far ahead of the listener.
+export const BUFFER_AHEAD_SECONDS = 90; // while playing/waiting: stay ~90 s ahead
+export const IDLE_AHEAD_SECONDS = 25; // before Play or while paused: warm ~25 s ahead
+export const KEEP_BEHIND_SECONDS = 60; // keep at least ~60 s behind the cursor when evicting
+export const MAX_BUFFER_BYTES = 32 * 1024 * 1024; // ~32 MB (~11 min of 24 kHz 16-bit PCM)
+const TIME_EMIT_MS = 66; // ~15 Hz progress-bar updates during continuous playback
 const RATE = 24000;
 // For the waiting ring only: finding a sentence's phonemes before its call
 // (a few tenths of a second), and listening seconds per character of text
@@ -91,11 +100,26 @@ function callStyle(delivery, known) {
 
 export class Reader extends EventTarget {
   #modelAbsentAt = -Infinity; // last time waitMs() saw the voice model not loaded
+  #segVersion = 0; // bumps whenever segments change (invalidates O(1) counts cache)
+  #countsCache = null;
+  #lastTimeEmitAt = 0;
 
-  constructor(engine, { gpuCap = GPU_CAP } = {}) {
+  constructor(engine, {
+    gpuCap = GPU_CAP,
+    bufferAhead = BUFFER_AHEAD_SECONDS,
+    idleAhead = IDLE_AHEAD_SECONDS,
+    keepBehind = KEEP_BEHIND_SECONDS,
+    maxBufferBytes = MAX_BUFFER_BYTES,
+  } = {}) {
     super();
     this.engine = engine;
     this.gpuCap = gpuCap; // phonemes per call on the graphics chip (adjustable with ?gpucap=N)
+    this.bufferAhead = bufferAhead;
+    this.idleAhead = idleAhead;
+    this.keepBehind = keepBehind;
+    this.maxBufferBytes = maxBufferBytes;
+    this.prepareAll = false; // true when preparing the full document for WAV download
+    this.buffered = false; // true when preparation paused because the look-ahead buffer is full
     this.shownAt = 0; // when the page last became visible
     this.sentences = [];
     // segments[i] = { clip, k }: sentence i is sentence number k of that clip.
@@ -160,6 +184,9 @@ export class Reader extends EventTarget {
     this.sentences = sentences;
     this.epoch++;
     this.segments = new Array(sentences.length).fill(null);
+    this.#segVersion++;
+    this.prepareAll = false;
+    this.buffered = false;
     this.phonemes.clear();
     this.directed.clear();
     this.single.clear();
@@ -169,6 +196,15 @@ export class Reader extends EventTarget {
     this.slowNoticed = false;
     this.#emit('generated');
     this.#emit('sentence');
+    this.#pump();
+  }
+
+  /** Prepares the whole document (disabling the look-ahead pause and eviction) so it can be downloaded. */
+  prepareFull() {
+    if (this.prepareAll || !this.sentences.length) return;
+    this.prepareAll = true;
+    this.buffered = false;
+    this.#emit('generated');
     this.#pump();
   }
 
@@ -243,6 +279,7 @@ export class Reader extends EventTarget {
       const clip = this.segments[i]?.clip;
       if (clip && (on ? !clip.studio : clip.skipped)) this.segments[i] = null;
     }
+    this.#segVersion++;
     if (on && this.loaded && !this.loaded.studio) {
       // The device's voice is heard: stop it at once and wait for the studio's version.
       if (this.state === 'playing' || this.state === 'waiting') this.#startAt(this.current);
@@ -306,20 +343,24 @@ export class Reader extends EventTarget {
     if (!this.directed.has(key)) {
       const british = this.#lang() === 'b';
       const deliveries = this.expressive ? direct(this.sentences, { british }) : this.sentences.map((s) => plainDelivery(s, { british }));
-      // What decides a sentence's audio (besides voice and speed): a clip made
-      // for the same signature is still right after the setting changed.
-      const sigs = deliveries.map((d) => JSON.stringify(d.parts));
-      this.directed.set(key, { deliveries, sigs });
+      // Signatures are computed lazily per sentence on first access (avoids eager
+      // JSON.stringify over thousands of sentences when opening an EPUB or PDF).
+      this.directed.set(key, { deliveries, sigs: new Array(deliveries.length) });
     }
     return this.directed.get(key);
   }
 
+  #sig(i) {
+    const d = this.#directed();
+    if (d.sigs[i] === undefined) d.sigs[i] = JSON.stringify(d.deliveries[i].parts);
+    return d.sigs[i];
+  }
+
   // True when a clip no longer matches the current voice, speed or delivery of its sentences.
   #outdated(clip) {
-    if (clip.studio) return clip.studio !== this.studioVoice || clip.sigs[0] !== this.#directed().sigs[clip.first];
+    if (clip.studio) return clip.studio !== this.studioVoice || clip.sigs[0] !== this.#sig(clip.first);
     if (clip.voice !== this.voice || clip.speed !== this.speed) return true;
-    const { sigs } = this.#directed();
-    return clip.sigs ? clip.sigs.some((s, k) => s !== sigs[clip.first + k]) : false;
+    return clip.sigs ? clip.sigs.some((s, k) => s !== this.#sig(clip.first + k)) : false;
   }
 
   // ---- transport ---------------------------------------------------------
@@ -334,6 +375,7 @@ export class Reader extends EventTarget {
     if (this.state === 'paused' && this.#holdsCurrent() && !this.audio.ended) {
       this.#setState('playing');
       this.audio.play().catch((e) => this.#playFailed(e));
+      this.#pump(); // expand look-ahead from idleAhead to bufferAhead
     } else {
       this.#startAt(this.current);
     }
@@ -392,9 +434,9 @@ export class Reader extends EventTarget {
   /** True when sentence i is prepared in the current voice and speed. */
   isFresh(i) {
     const clip = this.segments[i]?.clip;
-    if (clip?.studio) return clip.studio === this.studioVoice && clip.sigs[0] === this.#directed().sigs[i];
+    if (clip?.studio) return clip.studio === this.studioVoice && clip.sigs[0] === this.#sig(i);
     if (!clip || clip.voice !== this.voice || clip.speed !== this.speed) return false;
-    return !clip.sigs || clip.sigs[i - clip.first] === this.#directed().sigs[i];
+    return !clip.sigs || clip.sigs[i - clip.first] === this.#sig(i);
   }
 
   /** True when sentence i is prepared in full quality (not a quick "urgent" version) in the current voice and speed. */
@@ -404,7 +446,26 @@ export class Reader extends EventTarget {
 
   /** What decides how sentence i is said (changes with the setting and the voice's accent). */
   signature(index) {
-    return this.#directed().sigs[index];
+    return this.#sig(index);
+  }
+
+  // Single-pass cached counts for O(1) UI reads (invalidated automatically when
+  // segments, voice, speed, expressive or studio state change).
+  #counts() {
+    const key = `${this.voice}|${this.speed}|${this.expressive}|${this.studioVoice}|${this.studioOnly}|${this.#segVersion}`;
+    if (this.#countsCache?.key === key) return this.#countsCache;
+    let ready = 0;
+    let studio = 0;
+    let skipped = 0;
+    for (let i = 0; i < this.sentences.length; i++) {
+      const clip = this.segments[i]?.clip;
+      if (!clip || !this.isFresh(i)) continue;
+      if (!clip.plain) ready++;
+      if (clip.studio && !clip.skipped) studio++;
+      if (clip.skipped) skipped++;
+    }
+    this.#countsCache = { key, ready, studio, skipped };
+    return this.#countsCache;
   }
 
   /**
@@ -419,28 +480,35 @@ export class Reader extends EventTarget {
 
   /** How many sentences the studio voice has made (in the studio voice in use). */
   get studioCount() {
-    let n = 0;
-    for (let i = 0; i < this.sentences.length; i++) if (this.segments[i]?.clip.studio && !this.segments[i].clip.skipped && this.isFresh(i)) n++;
-    return n;
+    return this.#counts().studio;
   }
 
   /** "Studio only": how many sentences were passed over because the studio could not make them. */
   get studioSkipped() {
-    let n = 0;
-    for (let i = 0; i < this.sentences.length; i++) if (this.segments[i]?.clip.skipped && this.isFresh(i)) n++;
-    return n;
+    return this.#counts().skipped;
   }
 
   /** How many sentences are prepared in full quality in the current voice and speed. */
   get readyCount() {
-    let n = 0;
-    for (let i = 0; i < this.sentences.length; i++) if (this.isFinal(i)) n++;
-    return n;
+    return this.#counts().ready;
   }
 
   /** True when every sentence is prepared in the current voice and speed. */
   get complete() {
-    return this.sentences.length > 0 && this.readyCount === this.sentences.length;
+    return this.sentences.length > 0 && this.#counts().ready === this.sentences.length;
+  }
+
+  /** Approximate PCM audio memory currently held for this document, in bytes. */
+  get bufferedBytes() {
+    const seen = new Set();
+    let bytes = 0;
+    for (const seg of this.segments) {
+      if (seg && !seen.has(seg.clip)) {
+        seen.add(seg.clip);
+        bytes += seg.clip.pcm?.byteLength ?? 0;
+      }
+    }
+    return bytes;
   }
 
   /** True while the old voice is still heard after a voice change. */
@@ -575,10 +643,10 @@ export class Reader extends EventTarget {
     this.#pump();
   }
 
-  // Follows the playback position: moves the highlight, and switches to a
-  // newer clip (new voice or speed) at the first sentence boundary where one
-  // is ready.
-  #tick() {
+  // Follows the playback position: moves the highlight, switches to a newer
+  // clip (new voice or speed) at the first sentence boundary where one is
+  // ready, tops up the sliding look-ahead buffer, and emits throttled 'time'.
+  #tick(now = performance.now()) {
     const clip = this.loaded;
     if (!clip || (this.state !== 'playing' && this.state !== 'paused')) return;
     const index = clip.first + sentenceAt(clip.offsets, this.audio.currentTime * RATE);
@@ -589,14 +657,21 @@ export class Reader extends EventTarget {
         this.#startAt(index);
         return;
       }
+      this.#pump();
+      this.#lastTimeEmitAt = now;
+      this.#emit('time');
+      return;
     }
-    this.#emit('time');
+    if (now - this.#lastTimeEmitAt >= TIME_EMIT_MS) {
+      this.#lastTimeEmitAt = now;
+      this.#emit('time');
+    }
   }
 
-  #loop = () => {
+  #loop = (now = performance.now()) => {
     this.frame = null;
     if (this.state !== 'playing') return;
-    this.#tick();
+    this.#tick(now);
     this.frame = requestAnimationFrame(this.#loop);
   };
 
@@ -723,8 +798,8 @@ export class Reader extends EventTarget {
     }
     this.inFlight = null;
     this.busy = false;
-    // On the graphics chip, leave it free for a moment between calls.
-    if (again && this.engine.device === 'webgpu') setTimeout(() => this.#pump(), GPU_REST_MS);
+    // On the graphics chip, leave it free for a moment between calls (longer on phones).
+    if (again && this.engine.device === 'webgpu') setTimeout(() => this.#pump(), isMobileDevice() ? GPU_REST_MOBILE_MS : GPU_REST_MS);
     else if (again) this.#pump();
   }
 
@@ -734,18 +809,77 @@ export class Reader extends EventTarget {
     // The text, voice, speed or setting changed while waiting: plan again.
     const moved = () => epoch !== this.epoch || voice !== this.voice || speed !== this.speed || expressive !== this.expressive;
     const n = sentences.length;
-    let fresh = sentences.map((_, i) => this.isFresh(i));
     const stale = this.#heardStale();
-    let start = chooseStart(fresh, this.current, stale);
-    // Everything playable: re-make sentences that were made quickly ("urgent") in full quality.
+    let fresh;
+    let start = -1;
     let upgrade = false;
-    if (start < 0) {
-      fresh = sentences.map((_, i) => this.isFinal(i));
-      start = chooseStart(fresh, this.current);
-      upgrade = true;
+
+    if (this.prepareAll || (this.bufferAhead === Infinity && this.idleAhead === Infinity)) {
+      fresh = sentences.map((_, i) => this.isFresh(i));
+      start = chooseStart(fresh, this.current, stale);
+      // Everything playable: re-make sentences that were made quickly ("urgent") in full quality.
+      if (start < 0) {
+        fresh = sentences.map((_, i) => this.isFinal(i));
+        start = chooseStart(fresh, this.current);
+        upgrade = true;
+      }
+      if (start < 0) {
+        this.buffered = false;
+        return false;
+      }
+    } else {
+      // Sliding look-ahead buffer: only prepare up to `limit` seconds ahead of
+      // the listener so long PDFs/EPUBs don't thrash CPU/GPU or fill phone RAM.
+      const active = this.state === 'playing' || this.state === 'waiting';
+      const limit = active ? this.bufferAhead : this.idleAhead;
+      let elapsedNow = 0;
+      if (this.#holdsCurrent() && this.isFresh(this.current)) {
+        const { start: s } = this.#span(this.loaded, this.current);
+        elapsedNow = ((this.audio.currentTime - s / RATE) * speedFactor(this.loaded.speed)) / this.tempo;
+      }
+      let ahead = 0;
+      let hitLimit = false;
+      for (let i = this.current; i < n; i++) {
+        if (i === stale) continue;
+        if (!this.isFresh(i)) {
+          start = i;
+          break;
+        }
+        const sec = this.#seconds(i) ?? 0;
+        ahead += i === this.current ? Math.max(0, sec - elapsedNow) : sec;
+        if (ahead >= limit) {
+          hitLimit = true;
+          break;
+        }
+      }
+      if (start < 0 && stale >= 0 && !this.isFresh(stale)) {
+        // Everything ahead is buffered, so redo the stale currently-heard sentence now.
+        start = stale;
+      }
+      if (start < 0) {
+        // Reached the end of the document from current (without hitting the buffer cap):
+        // upgrade any quick "urgent" clips in the prepared tail so short texts finish cleanly.
+        if (!hitLimit) {
+          for (let i = this.current; i < n; i++) {
+            if (!this.isFinal(i)) {
+              start = i;
+              upgrade = true;
+              break;
+            }
+          }
+        }
+        if (start < 0) {
+          const wasBuffered = this.buffered;
+          this.buffered = !this.complete;
+          if (this.buffered !== wasBuffered) this.#emit('generated');
+          return false;
+        }
+      }
+      this.buffered = false;
+      fresh = sentences.map((_, i) => (upgrade ? this.isFinal(i) : this.isFresh(i)));
     }
-    if (start < 0) return false;
-    const { deliveries, sigs } = this.#directed();
+
+    const { deliveries } = this.#directed();
     // Only this sentence and the next are needed for a one-sentence call, and
     // only this one for an urgent call (phonemes for 28 texts take about half
     // a second, which would delay the first audio).
@@ -817,6 +951,30 @@ export class Reader extends EventTarget {
     // What is said (for the broken-audio check): the spoken text.
     const text = indices.map((i) => deliveries[i].parts.map((p) => p.text).join(' ')).join(' ');
 
+    const endsParagraph = (i) => i === n - 1 || sentences[i + 1].para !== sentences[i].para;
+    // Pauses are shortened for faster clips so they sound right when played slower.
+    const pauses = indices.map((i) => designedPause(sentences[i], endsParagraph(i)) / speedFactor(speed));
+    const joinedInside = indices.map((i) => i < call.last && Boolean(sentences[i].joined));
+    const style = callStyle(deliveries[start], phonemes[start]);
+    // Offload after-effects, sentence cutting, pauses and 16-bit conversion to
+    // the voice worker when the engine supports it (keeps the UI thread idle).
+    const assemble = call.spliced && !call.plain
+      ? null
+      : {
+          plain: Boolean(call.plain),
+          members,
+          lookahead: call.lookahead >= 0,
+          pauses,
+          joinedInside,
+          fadeIn: call.first === 0 ? 0.008 : 0.002,
+          seed: call.first + 1,
+          effects: style.shelfDb || style.gainDb ? { shelfDb: style.shelfDb, gainDb: style.gainDb } : null,
+        };
+
+    // Capture delivery signatures BEFORE awaiting render, so toggling Expressive
+    // reading (or accent) mid-flight never tags old-delivery audio as fresh.
+    const clipSigs = indices.map((i) => this.#sig(i));
+
     let result;
     const startedAt = performance.now();
     const renders = call.spliced && !call.plain ? renderCount(deliveries[start]) : 1;
@@ -825,7 +983,7 @@ export class Reader extends EventTarget {
     try {
       result = call.spliced && !call.plain
         ? await this.#renderSpliced({ delivery: deliveries[start], known: phonemes[start], voice, speed, text })
-        : await this.#renderStyled({ style: callStyle(deliveries[start], phonemes[start]), phonemes: members.join(' '), voice, speed, row: call.row, tokens: call.tokens, text });
+        : await this.#renderStyled({ style, phonemes: members.join(' '), voice, speed, row: call.row, tokens: call.tokens, text, assemble });
     } catch (error) {
       if (error.phase !== 'generate') throw error;
       // A group failed: make its sentences one by one; a lone sentence is skipped.
@@ -838,31 +996,38 @@ export class Reader extends EventTarget {
     if (epoch !== this.epoch) return true; // new text was loaded meanwhile
     this.ordinal++;
 
-    const endsParagraph = (i) => i === n - 1 || sentences[i + 1].para !== sentences[i].para;
-    // Pauses are shortened for faster clips so they sound right when played slower.
-    const pauses = indices.map((i) => designedPause(sentences[i], endsParagraph(i)) / speedFactor(speed));
-    const joinedInside = indices.map((i) => i < call.last && Boolean(sentences[i].joined));
-    const built = call.plain ? plainClip(result.samples, pauses[0], call.first + 1) : assembleCall({
-      audio: result.samples,
-      durations: result.durations,
-      members: result.spliced ? [members.join(' ')] : members,
-      lookahead: call.lookahead >= 0,
-      pauses,
-      joinedInside,
-      fadeIn: call.first === 0 ? 0.008 : 0.002,
-      seed: call.first + 1,
-    });
-    const method = !built ? 'failed' : result.spliced ? result.spliced : built.method;
+    let pcm;
+    let offsets;
+    let method;
+    if (result.assembled) {
+      pcm = result.pcm;
+      offsets = result.offsets;
+      method = result.method;
+    } else {
+      const built = call.plain ? plainClip(result.samples, pauses[0], call.first + 1) : assembleCall({
+        audio: result.samples,
+        durations: result.durations,
+        members: result.spliced ? [members.join(' ')] : members,
+        lookahead: call.lookahead >= 0,
+        pauses,
+        joinedInside,
+        fadeIn: call.first === 0 ? 0.008 : 0.002,
+        seed: call.first + 1,
+      });
+      method = !built ? 'failed' : result.spliced ? result.spliced : built.method;
+      pcm = built ? toInt16(built.samples) : null;
+      offsets = built ? built.offsets : null;
+    }
     this.calls.push({ ...call, voice, speed, ms: result.ms, method, key: deliveries[start].key, renders: result.stats.length, modelSpeed: result.modelSpeed });
-    if (!built) {
+    if (!pcm) {
       // The sentences could not be told apart: make them one by one instead.
       for (const i of indices) this.single.add(i);
       return true;
     }
-    const clip = { pcm: toInt16(built.samples), offsets: built.offsets, first: call.first, last: call.last, voice, speed, plain: Boolean(call.plain), sigs: sigs.slice(call.first, call.last + 1) };
+    const clip = { pcm, offsets, first: call.first, last: call.last, voice, speed, plain: Boolean(call.plain), sigs: clipSigs };
     const kept = callLength(phonemes, call.first, call.last);
     // One measurement per model call; the clip's listening time counts once.
-    result.stats.forEach((s, k) => this.stats.push({ tokens: s.tokens, kept: k ? 0 : kept, ms: s.ms, seconds: k ? 0 : built.samples.length / RATE, speed }));
+    result.stats.forEach((s, k) => this.stats.push({ tokens: s.tokens, kept: k ? 0 : kept, ms: s.ms, seconds: k ? 0 : pcm.length / RATE, speed }));
     this.overheads = [...this.overheads.slice(-3), Math.max(0, performance.now() - startedAt - result.ms)];
     this.#store(clip);
     return true;
@@ -871,9 +1036,12 @@ export class Reader extends EventTarget {
   // One model call in one style: the style's offset to the voice row, its
   // speed, then louder or brighter where it asks for it. A plain style is
   // exactly the plain call of before.
-  async #renderStyled({ style, phonemes, voice, speed, row, tokens, text }) {
+  async #renderStyled({ style, phonemes, voice, speed, row, tokens, text, assemble = null }) {
     const modelSpeed = styledSpeed(style, speed);
-    const result = await this.engine.render({ phonemes, voice, speed: modelSpeed, row, text, shift: styleShift(style, tokens) });
+    const result = await this.engine.render({ phonemes, voice, speed: modelSpeed, row, text, shift: styleShift(style, tokens), assemble });
+    if (result.assembled) {
+      return { ...result, modelSpeed, stats: [{ tokens: result.tokens, ms: result.ms }] };
+    }
     const samples = afterEffects(result.samples, style);
     return { ...result, raw: result.samples, samples, modelSpeed, stats: [{ tokens: result.tokens, ms: result.ms }] };
   }
@@ -913,6 +1081,8 @@ export class Reader extends EventTarget {
       if (!clip.studio && this.segments[i]?.clip.studio && this.isFresh(i)) continue;
       if (current || !this.segments[i]) this.segments[i] = { clip, k: i - clip.first };
     }
+    this.#segVersion++;
+    this.#evictOldClips();
     this.#emit('generated');
     if (this.state === 'waiting' && this.segments[this.current]) {
       const ahead = this.#readyAhead();
@@ -923,12 +1093,74 @@ export class Reader extends EventTarget {
     }
   }
 
+  // Rolling eviction: keeps PCM memory bounded on long PDFs/EPUBs by releasing
+  // clips far from the listener once total PCM exceeds maxBufferBytes.
+  // Never evicts while prepareAll is active, never evicts the loaded clip or
+  // sentences within [keepBehind, bufferAhead] around the current sentence.
+  #evictOldClips() {
+    if (this.prepareAll || !Number.isFinite(this.maxBufferBytes)) return;
+    const seen = new Set();
+    let totalBytes = 0;
+    for (const seg of this.segments) {
+      if (seg && !seen.has(seg.clip)) {
+        seen.add(seg.clip);
+        totalBytes += seg.clip.pcm?.byteLength ?? 0;
+      }
+    }
+    if (totalBytes <= this.maxBufferBytes) return;
+    // Protected window around the current sentence (stops at gaps so clips left
+    // behind after a long jump are always eligible for eviction).
+    let protectStart = Math.max(0, this.current - 2);
+    let behindSec = 0;
+    for (let i = this.current - 1; i >= 0; i--) {
+      const s = this.#seconds(i);
+      if (s === null) {
+        if (i < this.current - 2) break;
+        continue;
+      }
+      protectStart = i;
+      behindSec += s;
+      if (behindSec >= this.keepBehind && i <= this.current - 2) break;
+    }
+    let protectEnd = this.current;
+    let aheadSec = 0;
+    const keepAhead = Math.max(this.bufferAhead, this.idleAhead);
+    for (let i = this.current; i < this.sentences.length; i++) {
+      const s = this.#seconds(i);
+      if (s === null) {
+        if (i > this.current) break;
+        continue;
+      }
+      protectEnd = i;
+      aheadSec += s;
+      if (aheadSec >= keepAhead) break;
+    }
+    const candidates = [];
+    for (const clip of seen) {
+      if (clip === this.loaded) continue;
+      if (clip.last >= protectStart && clip.first <= protectEnd) continue;
+      const dist = clip.last < this.current ? this.current - clip.last : clip.first - this.current;
+      candidates.push({ clip, dist });
+    }
+    // Evict clips furthest away from the listener first.
+    candidates.sort((a, b) => b.dist - a.dist);
+    let evicted = false;
+    for (const { clip } of candidates) {
+      if (totalBytes <= this.maxBufferBytes) break;
+      for (let i = clip.first; i <= clip.last; i++) {
+        if (this.segments[i]?.clip === clip) this.segments[i] = null;
+      }
+      totalBytes -= clip.pcm?.byteLength ?? 0;
+      evicted = true;
+    }
+    if (evicted) this.#segVersion++;
+  }
+
   // One sentence could not be read: leave a short silence and carry on.
   #giveUp(indices, error) {
-    const { sigs } = this.#directed();
     for (const i of indices) {
       const pcm = new Int16Array(Math.round(0.3 * RATE));
-      this.#store({ pcm, offsets: [0, pcm.length], first: i, last: i, voice: this.voice, speed: this.speed, sigs: [sigs[i]] });
+      this.#store({ pcm, offsets: [0, pcm.length], first: i, last: i, voice: this.voice, speed: this.speed, sigs: [this.#sig(i)] });
       this.failedCount++;
       this.#emit('error', { error, fatal: false, index: i });
     }

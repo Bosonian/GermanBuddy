@@ -10,7 +10,7 @@
 //   - Each sentence keeps at most 40 ms of the model's own silence at each
 //     end; the rest of the pause is very quiet room tone, so the total
 //     silence between two sentences is exactly the designed pause.
-import { RATE, findGaps, matchBoundaries, silentEdges, shrinkEdges, cosFade, roomTone, makeRandom, limit } from './signal.js';
+import { RATE, findGaps, matchBoundaries, silentEdges, cosFade, roomTone, makeRandom, limit } from './signal.js';
 
 export const SAMPLES_PER_FRAME = 600; // one model "duration" unit = 600 samples (25 ms at 24 kHz)
 export const KEEP = 0.04; // seconds of the model's own silence kept at each sentence edge
@@ -135,6 +135,22 @@ export function assembleCall({ audio, durations, members, lookahead, pauses, joi
   }
   const bounds = [0, ...cuts.map((c) => Math.round(c * RATE)), audio.length];
   const random = makeRandom(seed);
+  // Prepare every piece once (one silence scan + one slice per sentence instead of four).
+  const prepared = [];
+  for (let k = 0; k < count; k++) {
+    const raw = audio.subarray(bounds[k], bounds[k + 1]);
+    // Inside one sentence that the splitter cut in two, keep the model's own pause untouched.
+    const keepLead = k > 0 && joinedInside[k - 1] ? Infinity : KEEP;
+    const keepTrail = joinedInside[k] && k < count - 1 ? Infinity : KEEP;
+    const { lead: rawLead, trail: rawTrail } = silentEdges(raw);
+    const a = Math.max(0, Math.round((rawLead - keepLead) * RATE));
+    const b = Math.max(a, raw.length - Math.max(0, Math.round((rawTrail - keepTrail) * RATE)));
+    const piece = cosFade(raw.slice(a, b), k === 0 ? fadeIn : 0.002, 0.002);
+    const dur = piece.length / RATE;
+    const lead = dur ? Math.max(0, Math.min(dur, rawLead - a / RATE)) : 0;
+    const trail = dur ? Math.max(0, Math.min(dur, rawTrail - (raw.length - b) / RATE)) : 0;
+    prepared.push({ piece, lead, trail });
+  }
   const parts = [];
   const offsets = [];
   let length = 0;
@@ -143,13 +159,7 @@ export function assembleCall({ audio, durations, members, lookahead, pauses, joi
     length += p.length;
   };
   for (let k = 0; k < count; k++) {
-    let piece = audio.slice(bounds[k], bounds[k + 1]);
-    // Inside one sentence that the splitter cut in two, keep the model's own pause untouched.
-    const keepLead = k > 0 && joinedInside[k - 1] ? Infinity : KEEP;
-    const keepTrail = joinedInside[k] && k < count - 1 ? Infinity : KEEP;
-    piece = shrinkEdges(piece, keepLead, keepTrail);
-    cosFade(piece, k === 0 ? fadeIn : 0.002, 0.002);
-    const { lead, trail } = silentEdges(piece);
+    const { piece, lead, trail } = prepared[k];
     // The very start of a call: make sure exactly KEEP seconds of quiet come
     // before the speech, because the pause before it was planned that way.
     if (k === 0 && lead < KEEP) {
@@ -160,7 +170,7 @@ export function assembleCall({ audio, durations, members, lookahead, pauses, joi
     let gap = 0;
     if (!(joinedInside[k] && k < count - 1)) {
       // Silence after this sentence = its trailing silence + room tone + the next one's leading silence.
-      const nextLead = k < count - 1 ? Math.min(KEEP, nextPieceLead(audio, bounds, k + 1, joinedInside)) : KEEP;
+      const nextLead = k < count - 1 ? Math.min(KEEP, prepared[k + 1].lead) : KEEP;
       gap = Math.max(0, pauses[k] - trail - nextLead);
     }
     push(roomTone(gap, random));
@@ -173,12 +183,6 @@ export function assembleCall({ audio, durations, members, lookahead, pauses, joi
     o += p.length;
   }
   return { samples, offsets, method };
-}
-
-// Leading silence the next piece will have after its edges are shortened.
-function nextPieceLead(audio, bounds, k, joinedInside) {
-  const piece = shrinkEdges(audio.slice(bounds[k], bounds[k + 1]), KEEP, joinedInside[k] ? Infinity : KEEP);
-  return silentEdges(piece).lead;
 }
 
 const SPLICE_FADE = 0.012; // seconds of overlap where two renders meet

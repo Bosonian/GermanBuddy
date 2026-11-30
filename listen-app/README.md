@@ -139,6 +139,27 @@ pressing Play. The PDF is read on the device and never leaves it.
   spoken words only on the way to the voice, as for pasted text
   (`src/pdf/handoff.js` explains the split).
 
+## Opening an EPUB
+
+"Open EPUB" above the text box (or dropping an `.epub` file onto the text box)
+puts a DRM-free EPUB book's readable text into the text box, where it can still
+be edited before pressing Play. The book is read on the device and never leaves it.
+
+- What is read: book title, author, headings, paragraphs, blockquotes and list
+  items, in the book's reading order (spine). Tables and equations are announced
+  with one word ("Table omitted.", "Equation."). Left out: tables of contents
+  (`nav`), footnotes/endnotes, footnote markers, page-break numbers, captions,
+  scripts and styles.
+- Images, fonts, audio and video inside the EPUB are skipped without being
+  decompressed, keeping illustrated books fast and light on memory.
+- DRM-locked EPUBs are refused with a plain message; standard EPUB font
+  obfuscation is allowed.
+- Progress shows as "Reading EPUB: chapter N of M" with a Cancel button. Only
+  one source (PDF, EPUB or link) runs at a time; if the text box already holds
+  text, Hearshot asks first.
+- The EPUB reader and `fflate` (MIT, ~8 KB gzipped) are downloaded only the
+  first time an EPUB is opened or dropped.
+
 ## Reading a link
 
 "Read a link" above the text box opens a small field: paste the address of a
@@ -334,14 +355,19 @@ goes to your own helper server, which fetches the page from the website (see
 | `src/reader/reader.js` | Prepares ahead of time, plays the prepared pieces in order, highlight, tempo, skip, voice changes without gaps, download. |
 | `src/reader/schedule.js` | Tempo-to-speed steps and preparation-speed measurements. |
 | `src/reader/audio.js` | 16-bit audio and WAV files. |
+| `src/engine/device.js` | Mobile vs. desktop engine defaults (Standard WebAssembly and capped CPU threads on phones, WebGPU on desktop). |
 | `src/engine/kokoro-engine.js` | The voice engine as the rest of the app sees it: engine modes, falling back from the graphics chip, removing the old model. |
-| `src/engine/kokoro.worker.js` | Runs the Kokoro model in a background thread. |
+| `src/engine/kokoro.worker.js` | Runs the Kokoro model plus sentence cutting, pauses and 16-bit audio assembly in a background thread. |
 | `src/engine/phonemes.js` | Turns text into the sound symbols the model reads (a copy of kokoro-js's own rules). |
 | `src/engine/check-audio.js` | Spots broken model output (silent, not-a-number, absurd length). |
 | `src/ui/wait.js` | How the waiting ring moves (never backwards, never full before the sound) and the rule for repeated taps. |
 | `src/ui/ring.js` | Draws the waiting ring around the Play button. |
+| `src/ui/ux.js` | Listening time remaining, scrub bar math, chapter/heading detection, and sleep timer. |
+| `src/ui/session.js` | Auto-saves the active text and sentence position in IndexedDB so reloads can resume where you left off. |
 | `src/voices.js` | The list of voices and their plain-English names. |
+| `src/studio/` | "Studio voice" (Colab Pro): mood rules (`moods.js`), helper polling & adaptive look-ahead (`studio.js`), and persistent IndexedDB audio cache (`cache.js`). |
 | `src/pdf/` | "Open PDF": the button's logic (`open-pdf.js`, loaded only when used), the background thread (`pdf.worker.js`), text for the text box (`handoff.js`), the messages (`messages.js`), and the copied research layer. |
+| `src/epub/` | "Open EPUB" (loaded only when used): ZIP/OPF/XHTML extraction (`extract.js`), UI wiring (`open-epub.js`), and plain-English messages (`messages.js`). Reuses `src/pdf/listen.js` and `src/pdf/handoff.js`. |
 | `src/link/` | "Read a link" (loaded only when used): sorting the address (`classify.js`), asking the helper to fetch the page (`fetch-page.js`), picking out the article (`extract.js`), all three in one call (`index.js`). The field and its messages are in `main.js`. |
 | `tests/` | Tests for the splitter, spoken forms, the director (on the stress paragraph and on plain prose), the call planning and cutting, the speed rules, the broken-audio check and the waiting ring. |
 | `vercel.json` | Build settings and headers for Vercel. |

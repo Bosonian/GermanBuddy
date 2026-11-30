@@ -18,7 +18,7 @@
 //     together. "number" and "volume" get their capital back there.
 //   - ALL-CAPS headings are title-cased ("UP TO 5 GB OF STORAGE" -> "... 5 Gb
 //     Of Storage"), and spokenForms only knows "GB" and "EUR" in capitals.
-import { DEFAULT_SETTINGS, listeningText } from './listen.js';
+import { DEFAULT_SETTINGS, listeningItems, listeningText } from './listen.js';
 import { openPdf } from './hearshot-doc.js';
 import { pageProblems } from './messages.js';
 
@@ -70,5 +70,10 @@ export async function extractPdf(bytes, { LiteParse, onOpen = () => {}, onPage =
   }
   const { scanned, blank, order } = pageProblems(doc.stats, pageList);
   // Blank pages are skipped too (in case a stray mark gave them a block).
-  return { text: pdfText(blocks, { skipPages: [...scanned, ...blank] }), scanned, blank, order };
+  const skip = new Set([...scanned, ...blank]);
+  const kept = skip.size ? blocks.filter((b) => !skip.has(b.page)) : blocks;
+  const items = listeningItems(kept, DEFAULT_SETTINGS);
+  const text = repairForApp(items.map((i) => i.text).join('\n\n'));
+  const headings = items.filter((i) => i.kind === 'heading').map((i) => repairForApp(i.text));
+  return { text, headings, scanned, blank, order };
 }

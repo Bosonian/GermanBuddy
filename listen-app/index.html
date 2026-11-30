@@ -38,9 +38,13 @@
           <button id="pdf-button" class="button" type="button" aria-describedby="pdf-help">Open PDF</button>
           <input id="pdf-file" class="visually-hidden" type="file" accept=".pdf,application/pdf" tabindex="-1" aria-hidden="true" />
           <span id="pdf-help" class="visually-hidden">Reads the text of a PDF into the text box. The file stays on this device.</span>
+          <!-- Open EPUB (src/epub/): read on this device; the file never leaves it. -->
+          <button id="epub-button" class="button" type="button" aria-describedby="epub-help">Open EPUB</button>
+          <input id="epub-file" class="visually-hidden" type="file" accept=".epub,application/epub+zip" tabindex="-1" aria-hidden="true" />
+          <span id="epub-help" class="visually-hidden">Reads the text of an EPUB book into the text box. The file stays on this device.</span>
           <!-- Read a link (src/link/): your own helper server fetches the page; the article is picked out on this device. -->
           <button id="link-button" class="button" type="button" aria-expanded="false" aria-controls="link-form">Read a link</button>
-          <!-- One line for whichever source is at work (a PDF or a link), with its Cancel. -->
+          <!-- One line for whichever source is at work (a PDF, an EPUB or a link), with its Cancel. -->
           <div id="source-status" class="source-status" hidden>
             <span id="source-status-text" class="muted small" role="status" aria-live="polite"></span>
             <button id="source-cancel" class="button" type="button">Cancel</button>
@@ -61,6 +65,7 @@
         <textarea id="text" spellcheck="false" placeholder="Paste or type anything here, then press Play."></textarea>
         <div id="reading" class="reading" hidden aria-labelledby="text-label"></div>
         <div class="doc-actions">
+          <select id="chapter-select" class="chapter-select" aria-label="Jump to chapter" hidden></select>
           <button id="edit-button" class="button" type="button" hidden>Edit text</button>
           <button id="clear-button" class="button" type="button">Clear</button>
         </div>
@@ -112,10 +117,18 @@
           </select>
         </div>
         <p id="mode-help" class="muted small">
-          Automatic uses the graphics chip when this browser offers it, otherwise the standard engine.
-          Each needs its own one-time download (about 326 MB for the graphics chip, 163 MB for its smaller
-          experimental model, 177 MB for standard); all stay saved, so you can switch back and forth to compare.
-          If the graphics chip produces faulty audio, Hearshot switches to standard by itself.
+          Automatic uses the standard engine on phones and tablets (faster to stay responsive and half the
+          memory), and the graphics chip on computers that offer it. Each needs its own one-time download
+          (about 326 MB for the graphics chip, 163 MB for its smaller experimental model, 177 MB for
+          standard); all stay saved, so you can switch back and forth to compare. If the graphics chip
+          produces faulty audio, Hearshot switches to standard by itself.
+        </p>
+        <div id="wake-lock-field" class="field check" hidden>
+          <input id="wake-lock" type="checkbox" checked aria-describedby="wake-lock-help" />
+          <label for="wake-lock">Keep screen awake while playing</label>
+        </div>
+        <p id="wake-lock-help" class="muted small" hidden>
+          Prevents the phone from locking mid-chapter, which can pause browser audio.
         </p>
       </details>
 
@@ -123,11 +136,14 @@
     </main>
 
     <section class="player" aria-label="Player">
+      <button id="follow-button" class="button primary follow-pill" type="button" hidden>Back to playing</button>
       <div class="player-inner">
         <div class="progress">
-          <div id="progress-bar" class="bar" role="progressbar" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-            <span id="bar-ready" class="bar-ready"></span>
-            <span id="bar-played" class="bar-played"></span>
+          <div id="progress-bar" class="bar-wrap" role="slider" tabindex="0" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="bar">
+              <span id="bar-ready" class="bar-ready"></span>
+              <span id="bar-played" class="bar-played"></span>
+            </div>
           </div>
           <div class="progress-text">
             <span id="position-text">Nothing to read yet</span>
@@ -168,10 +184,27 @@
           <div class="field">
             <label for="tempo">Tempo <output id="tempo-value" for="tempo">1.00×</output></label>
             <input id="tempo" type="range" min="0.5" max="2.5" step="0.05" value="1" />
+            <div id="tempo-presets" class="tempo-presets" role="group" aria-label="Quick tempo">
+              <button type="button" class="chip" data-tempo="1">1×</button>
+              <button type="button" class="chip" data-tempo="1.25">1.25×</button>
+              <button type="button" class="chip" data-tempo="1.5">1.5×</button>
+              <button type="button" class="chip" data-tempo="1.75">1.75×</button>
+              <button type="button" class="chip" data-tempo="2">2×</button>
+            </div>
           </div>
           <div class="field voice-field">
             <label for="voice">Voice</label>
             <select id="voice"></select>
+          </div>
+          <div class="field sleep-field">
+            <label for="sleep-timer">Sleep <output id="sleep-value" for="sleep-timer"></output></label>
+            <select id="sleep-timer">
+              <option value="off">Off</option>
+              <option value="15">15 min</option>
+              <option value="30">30 min</option>
+              <option value="45">45 min</option>
+              <option value="paragraph">End of paragraph</option>
+            </select>
           </div>
           <div class="field download">
             <button id="download-button" class="button" type="button" disabled>Download audio</button>

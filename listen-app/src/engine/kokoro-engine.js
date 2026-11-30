@@ -219,7 +219,7 @@ export function createKokoroEngine({ mode = 'auto', dtype = null, threads = null
       return ask({ type: 'phonemize', texts, lang: voice[0] === 'b' ? 'b' : 'a' });
     },
 
-    async render({ phonemes, voice, speed = 1, row, text = '', style = null, shift = null }) {
+    async render({ phonemes, voice, speed = 1, row, text = '', style = null, shift = null, assemble = null }) {
       for (;;) {
         // Wait for the model first, so the device checked below is the one used.
         waiting++;
@@ -229,15 +229,20 @@ export function createKokoroEngine({ mode = 'auto', dtype = null, threads = null
           waiting--;
         }
         const onGpu = engine.device === 'webgpu';
+        // Tests may override `engine.check` on WebGPU to simulate broken audio;
+        // only offload assembly when the standard check can run in the worker.
+        const workerAssemble = onGpu && engine.check !== checkAudio ? null : assemble;
         let result;
-        let problem;
+        let problem = '';
         try {
-          result = await ask({ type: 'render', phonemes, voice, speed, row, style, shift });
+          result = await ask({ type: 'render', phonemes, voice, speed, row, style, shift, text, assemble: workerAssemble });
           if (slowdown > 1) {
             await new Promise((resolve) => setTimeout(resolve, (slowdown - 1) * result.ms));
             result.ms *= slowdown;
           }
-          problem = engine.check(result.samples, result.sampleRate, text, speed);
+          if (onGpu) {
+            problem = result.assembled ? (result.problem || '') : engine.check(result.samples, result.sampleRate, text, speed);
+          }
         } catch (error) {
           if (!onGpu || error.phase === 'cancelled') throw error;
           problem = 'error';
