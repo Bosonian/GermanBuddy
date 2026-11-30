@@ -241,7 +241,7 @@ export function blocksToText(blocks) {
   return parts;
 }
 
-function finish({ title, byline, site, declared, parts, warnings }) {
+function finish({ title, byline, site, declared, parts, headings = [], warnings }) {
   const body = parts.join('\n\n');
   const words = countWords(body);
   const g = guessLang(body.slice(0, 20000));
@@ -252,7 +252,7 @@ function finish({ title, byline, site, declared, parts, warnings }) {
     warnings.push(`This page seems to be in ${name}. Hearshot's voices speak English, German and Spanish, so they will mispronounce it.`);
   }
   const head = [title && title.replace(/[.:]?$/, '.'), byline && `By ${byline.replace(/^(by|von)\s+/i, '')}.`].filter(Boolean);
-  return { ok: true, title, byline, site, language, words, minutes: Math.max(1, Math.round(words / WPM)), text: [...head, body].filter(Boolean).join('\n\n'), warnings };
+  return { ok: true, title, byline, site, language, words, minutes: Math.max(1, Math.round(words / WPM)), text: [...head, body].filter(Boolean).join('\n\n'), headings, warnings };
 }
 
 const siteOf = (url) => { try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; } };
@@ -291,8 +291,9 @@ export async function extractArticle(html, finalUrl, { DOMParser: DP } = {}) {
     if (blocks.length && blocks[0].type === 'heading' && blocks[0].text.toLowerCase() === title.toLowerCase()) blocks.shift();
     const byline = norm(article.byline).slice(0, 120);
     const parts = blocksToText(blocks);
+    const headings = blocks.filter((b) => b.type === 'heading').map((b) => b.text);
     if (!parts.some((p) => !Object.values(NOTE).includes(p))) return { ok: false, message: EXTRACT_MESSAGES.nothing };
-    return finish({ title, byline, site, declared: (article.lang || declaredRaw || '').slice(0, 2).toLowerCase(), parts, warnings: [] });
+    return finish({ title, byline, site, declared: (article.lang || declaredRaw || '').slice(0, 2).toLowerCase(), parts, headings, warnings: [] });
   } catch {
     return { ok: false, message: EXTRACT_MESSAGES.failed };
   }

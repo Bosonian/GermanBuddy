@@ -362,6 +362,8 @@ goes to your own helper server, which fetches the page from the website (see
 | `src/engine/check-audio.js` | Spots broken model output (silent, not-a-number, absurd length). |
 | `src/ui/wait.js` | How the waiting ring moves (never backwards, never full before the sound) and the rule for repeated taps. |
 | `src/ui/ring.js` | Draws the waiting ring around the Play button. |
+| `src/ui/ux.js` | Listening time remaining, scrub bar math, chapter/heading detection, and sleep timer. |
+| `src/ui/session.js` | Auto-saves the active text and sentence position in IndexedDB so reloads can resume where you left off. |
 | `src/voices.js` | The list of voices and their plain-English names. |
 | `src/studio/` | "Studio voice" (Colab Pro): mood rules (`moods.js`), helper polling & adaptive look-ahead (`studio.js`), and persistent IndexedDB audio cache (`cache.js`). |
 | `src/pdf/` | "Open PDF": the button's logic (`open-pdf.js`, loaded only when used), the background thread (`pdf.worker.js`), text for the text box (`handoff.js`), the messages (`messages.js`), and the copied research layer. |

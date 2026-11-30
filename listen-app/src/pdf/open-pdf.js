@@ -98,18 +98,20 @@ async function read(file, deps, run) {
       finish();
       run.worker = null;
       const result = resultMessage({ hasText: Boolean(data.text.trim()), scanned: data.scanned, order: data.order });
+      const title = file.name ? file.name.replace(/\.pdf$/i, '') : '';
+      const meta = { title, headings: data.headings ?? [] };
       if (!result.ok) {
         current = null;
         showMessage(result.text);
       } else if (deps.hasText()) {
         // The text box already holds text: ask first.
         deps.askToReplace(`the text of ${file.name ? `“${file.name}”` : 'the PDF'}`, {
-          onReplace: () => place(data.text, result.text, deps, run),
+          onReplace: () => place(data.text, result.text, meta, deps, run),
           onKeep: () => {
             if (current === run) current = null;
           },
         });
-      } else place(data.text, result.text, deps, run);
+      } else place(data.text, result.text, meta, deps, run);
     }
   };
   // The thread itself failed: it could not be loaded (offline) or ran out of memory.
@@ -123,10 +125,10 @@ async function read(file, deps, run) {
   worker.postMessage({ cmd: 'open', bytes }, [bytes]);
 }
 
-function place(text, notes, deps, run) {
+function place(text, notes, meta, deps, run) {
   if (current !== run) return;
   current = null;
-  deps.putText(text);
+  deps.putText(text, meta);
   deps.showMessage(`The text of the PDF is in the box. Press Play to listen.${notes ? ' ' + notes : ''}`, { info: true });
 }
 

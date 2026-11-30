@@ -90,22 +90,24 @@ async function read(file, deps, run) {
     return;
   }
   const label = result.title ? `“${result.title}”` : file.name ? `“${file.name}”` : 'the EPUB';
+  const fallbackTitle = result.title || (file.name ? file.name.replace(/\.epub$/i, '') : '');
   if (deps.hasText()) {
     deps.askToReplace(`the text of ${label}`, {
-      onReplace: () => place(result, deps, run),
+      onReplace: () => place(result, fallbackTitle, deps, run),
       onKeep: () => {
         if (current === run) current = null;
       },
     });
   } else {
-    place(result, deps, run);
+    place(result, fallbackTitle, deps, run);
   }
 }
 
-function place(result, deps, run) {
+function place(result, title, deps, run) {
   if (current !== run) return;
   current = null;
-  deps.putText(result.text);
+  const headings = result.chapters.map((c) => c.title).filter(Boolean);
+  deps.putText(result.text, { title, headings });
   deps.showMessage(
     resultMessage({
       title: result.title,
