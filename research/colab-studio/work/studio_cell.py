@@ -8,8 +8,10 @@
 #   status/  ready.json, heartbeat.json and log.txt (one line a minute)
 # The machine is released after IDLE_MIN quiet minutes, so it stops spending compute units.
 IDLE_MIN = 10
+KEEP_MODELS = True
 
 import os, re, json, time, wave, shutil, difflib, threading, subprocess
+from concurrent.futures import ThreadPoolExecutor
 T0 = time.time(); stamps = {}
 def stamp(k): stamps[k] = round(time.time() - T0, 1); print(f"{stamps[k]:7.1f} s  {k}", flush=True)
 
@@ -33,31 +35,39 @@ subprocess.run("uv pip install --system -q --no-deps chatterbox-tts && "
 stamp("installed")
 
 import numpy as np, torch, librosa
+from scipy.signal import resample_poly
 from huggingface_hub import snapshot_download
 
 def fetch(repo, name, ignore=()):
     """Model files: from the Drive folder if they are there, else from Hugging Face, and then a
-    copy goes to Drive in the background. Returns the local folder and where the files came from."""
+    copy goes to Drive in the background (only when KEEP_MODELS is True). Returns (local_dir, source)."""
     local, kept = f"/content/models/{name}", f"{D}/models/{name}"
-    if os.path.exists(f"{kept}/COMPLETE"):
+    if KEEP_MODELS and os.path.exists(f"{kept}/COMPLETE"):
         shutil.copytree(kept, local, dirs_exist_ok=True); return local, "drive"
     snapshot_download(repo, local_dir=local, ignore_patterns=list(ignore) + ["*.md", ".gitattributes", "*.png", "*.msgpack", "*.h5", "*.ot"])
-    def keep():
-        t = time.time(); shutil.copytree(local, kept, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".cache"))
-        open(f"{kept}/COMPLETE", "w").write(time.strftime("%Y-%m-%d %H:%M:%S")); log(f"kept {name} in Drive, {time.time() - t:.0f} s")
-    threading.Thread(target=keep, daemon=True).start()
+    if KEEP_MODELS:
+        def keep():
+            t = time.time(); shutil.copytree(local, kept, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".cache"))
+            open(f"{kept}/COMPLETE", "w").write(time.strftime("%Y-%m-%d %H:%M:%S")); log(f"kept {name} in Drive, {time.time() - t:.0f} s")
+        threading.Thread(target=keep, daemon=True).start()
     return local, "download"
 
+# Download both model snapshots in parallel to cut cold-start time.
+with ThreadPoolExecutor(max_workers=2) as pool:
+    f_voice = pool.submit(fetch, "ResembleAI/chatterbox-turbo", "chatterbox-turbo", ("s3gen.safetensors",))  # Turbo never loads that file
+    f_asr = pool.submit(fetch, "openai/whisper-base.en", "whisper-base.en")
+    path_voice, src_voice = f_voice.result()
+    path_asr, src_asr = f_asr.result()
+stamp(f"model files ({src_voice}, {src_asr})")
+
 from chatterbox.tts_turbo import ChatterboxTurboTTS
-path, src_voice = fetch("ResembleAI/chatterbox-turbo", "chatterbox-turbo", ignore=["s3gen.safetensors"])  # Turbo never loads that file
-stamp(f"voice model files ({src_voice})")
-m = ChatterboxTurboTTS.from_local(path, "cuda")
+m = ChatterboxTurboTTS.from_local(path_voice, "cuda")
 _norm = m.norm_loudness  # NumPy 2: keep the voice sample 32-bit (see NOTES.md)
 m.norm_loudness = lambda wav, sr, target_lufs=-27: np.asarray(_norm(wav, sr, target_lufs), dtype=np.float32)
 stamp("voice model loaded")
 from transformers import pipeline
-path, src_asr = fetch("openai/whisper-base.en", "whisper-base.en")
-asr_pipe = pipeline("automatic-speech-recognition", model=path, device=0)
+# Run Whisper in fp16 on CUDA Tensor Cores (~2x faster guard, half VRAM).
+asr_pipe = pipeline("automatic-speech-recognition", model=path_asr, device=0, torch_dtype=torch.float16)
 stamp(f"checker loaded ({src_asr})")
 
 conds = {}
@@ -74,13 +84,26 @@ def words(s):
     s = re.sub(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*", " ", s.lower().replace("’", "'"))
     return re.findall(r"[a-z0-9']+", s)
 LAUGHY = re.compile(r"^((h+[aeiou]+)+h*|ah+|eh+|heh|hah|ha|he|hm+|mm+|oh|uh|you)$")
-def guard(j, a, sr, heard):
+def audio_metrics(a, sr):
     db = frame_db(a, sr); act = db > db.max() - 40; idx = np.where(act)[0]
     core = (idx[-1] - idx[0] + 1) * 0.02 if idx.size else 0
     gaps = run = 0
     for v in act[idx[0]:idx[-1] + 1] if idx.size else []:
         run = run + 1 if not v else 0; gaps = max(gaps, run)
-    r = dict(core=round(core, 2), max_gap=round(gaps * 0.02, 2), heard=heard)
+    return round(core, 2), round(gaps * 0.02, 2)
+
+def fast_guard_fail(j, core, max_gap):
+    """Cheap energy/duration check before running Whisper ASR: catches obviously broken renders fast."""
+    if j.get("kind") == "laugh":
+        return None if 0.25 <= core <= 3.5 else f"core={core:.2f}"
+    n = len(re.sub(r"\[[a-z ]+\]|\W", "", j["text"].lower())); lo, hi = 0.15 + 0.03 * n, 0.8 + 0.12 * n
+    why = []
+    if not (lo <= core <= hi): why.append(f"length {core:.2f}s not in [{lo:.2f},{hi:.2f}]")
+    if max_gap > 0.8: why.append(f"internal silence {max_gap:.2f}s")
+    return "; ".join(why) or None
+
+def guard(j, core, max_gap, heard):
+    r = dict(core=core, max_gap=max_gap, heard=heard)
     if j.get("kind") == "laugh":
         ws = [w for w in words(heard) if not LAUGHY.match(w)]
         ok = not ws and 0.25 <= core <= 3.5; r.update(ok=bool(ok), why=None if ok else f"words={ws} core={core:.2f}"); return r
@@ -89,13 +112,18 @@ def guard(j, a, sr, heard):
     for op, a0, a1, b0, b1 in difflib.SequenceMatcher(a=ref, b=hyp, autojunk=False).get_opcodes():
         if op in ("replace", "delete"): miss += a1 - a0
         if op in ("replace", "insert"): ins += max(0, (b1 - b0) - (a1 - a0 if op == "replace" else 0))
-    n = len(re.sub(r"\[[a-z ]+\]|\W", "", j["text"].lower())); lo, hi = 0.15 + 0.03 * n, 0.8 + 0.12 * n
     why = []
     if miss > (0 if len(ref) <= 3 else max(1, int(0.2 * len(ref)))): why.append(f"missing/replaced {miss}/{len(ref)}")
     if ins >= 2: why.append(f"inserted {ins}")
-    if not (lo <= core <= hi): why.append(f"length {core:.2f}s not in [{lo:.2f},{hi:.2f}]")
-    if gaps * 0.02 > 0.8: why.append(f"internal silence {gaps * 0.02:.2f}s")
+    fast = fast_guard_fail(j, core, max_gap)
+    if fast: why.append(fast)
     r.update(ok=not why, why="; ".join(why) or None); return r
+
+def to_16k(w, sr):
+    """Fast 24 kHz -> 16 kHz polyphase resample (exact 2:3 ratio), falling back to librosa for other rates."""
+    if sr == 24000: return resample_poly(w, 2, 3).astype(np.float32, copy=False)
+    if sr == 16000: return w
+    return librosa.resample(w, orig_sr=sr, target_sr=16000).astype(np.float32, copy=False)
 
 def render(j):
     """One line: render, check, one retry with another seed. Returns the audio (or None) and the record."""
@@ -103,10 +131,20 @@ def render(j):
     for attempt in (1, 2):
         seed = int(j.get("seed", 1)) + (500 if attempt == 2 else 0)
         torch.manual_seed(seed); torch.cuda.manual_seed_all(seed); m.conds = voice(j["voice"])
-        t = time.time(); w = m.generate(j["text"]).squeeze(0).cpu().numpy().astype(np.float32); dt = time.time() - t
-        a16 = librosa.resample(w, orig_sr=m.sr, target_sr=16000)
-        heard = asr_pipe({"raw": a16, "sampling_rate": 16000}, generate_kwargs={"max_new_tokens": 160})["text"].strip()
-        g = guard(j, w, m.sr, heard); tries.append(dict(attempt=attempt, seed=seed, compute_s=round(dt, 2), audio_s=round(len(w) / m.sr, 2), **g))
+        t = time.time()
+        with torch.inference_mode():
+            w = m.generate(j["text"]).squeeze(0).cpu().numpy().astype(np.float32)
+        dt = time.time() - t
+        core, max_gap = audio_metrics(w, m.sr)
+        fast_err = fast_guard_fail(j, core, max_gap)
+        if fast_err:
+            tries.append(dict(attempt=attempt, seed=seed, compute_s=round(dt, 2), audio_s=round(len(w) / m.sr, 2),
+                              core=core, max_gap=max_gap, heard="", ok=False, why=fast_err))
+            continue
+        a16 = to_16k(w, m.sr)
+        with torch.inference_mode():
+            heard = asr_pipe({"raw": a16, "sampling_rate": 16000}, generate_kwargs={"max_new_tokens": 160})["text"].strip()
+        g = guard(j, core, max_gap, heard); tries.append(dict(attempt=attempt, seed=seed, compute_s=round(dt, 2), audio_s=round(len(w) / m.sr, 2), **g))
         if g["ok"]: return w, tries
     return None, tries
 def write_wav(path, a, sr):
@@ -115,7 +153,13 @@ def write_wav(path, a, sr):
     with wave.open(path, "wb") as f:
         f.setnchannels(1); f.setsampwidth(2); f.setframerate(sr); f.writeframes((np.clip(a, -1, 1) * 32767).astype(np.int16).tobytes())
 
-_ = m.generate("Hello there.") if (m.conds is not None) else None  # first call on a card is slow; get it over with
+# Pre-warm voice conditionals, CUDA kernels and Whisper so the first real line is fast.
+for _v in list(REFS): voice(_v)
+if conds:
+    m.conds = next(iter(conds.values()))
+    with torch.inference_mode():
+        _warm = m.generate("Hello there.").squeeze(0).cpu().numpy().astype(np.float32)
+        _ = asr_pipe({"raw": to_16k(_warm, m.sr), "sampling_rate": 16000}, generate_kwargs={"max_new_tokens": 16})
 stamp("ready")
 json.dump(dict(stamps=stamps, gpu=torch.cuda.get_device_name(0), voice_model_from=src_voice, checker_from=src_asr,
                at=time.strftime("%Y-%m-%d %H:%M:%S")), open(f"{D}/status/ready.json", "w"))
@@ -148,7 +192,8 @@ while True:
         except Exception as e:
             rec = dict(id=jid, result="error", error=repr(e)[:300])
         rec.update(created=j.get("created"), seen_epoch=round(seen, 1), done_epoch=round(time.time(), 1), seen_to_done_s=round(time.time() - seen, 2))
-        json.dump(rec, open(f"{D}/audio/{jid}.json", "w")); os.replace(src, f"{D}/jobs/done/{name}")
+        with open(f"{D}/audio/{jid}.json.tmp", "w") as f: json.dump(rec, f)
+        os.replace(f"{D}/audio/{jid}.json.tmp", f"{D}/audio/{jid}.json"); os.replace(src, f"{D}/jobs/done/{name}")
         done += 1; last_work = time.time(); log(f"line {jid}: {rec['result']} in {rec['seen_to_done_s']} s"); print(jid, rec["result"], rec["seen_to_done_s"], "s", flush=True)
     if time.time() - last_work > IDLE_MIN * 60:
         log(f"quiet for {IDLE_MIN} min, releasing the machine"); drive.flush_and_unmount()
