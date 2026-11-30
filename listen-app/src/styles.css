@@ -203,6 +203,8 @@ textarea {
 }
 .reading p {
   margin: 0 0 1em;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 4.5em;
 }
 
 .sentence {
@@ -440,13 +442,16 @@ textarea.drop-target {
 }
 .bar span {
   position: absolute;
-  inset: 0 auto 0 0;
-  width: 0;
+  inset: 0;
+  width: 100%;
+  transform: scaleX(0);
+  transform-origin: left center;
   border-radius: 3px;
+  will-change: transform;
 }
 .bar-ready {
   background: var(--ready);
-  transition: width 0.3s;
+  transition: transform 0.3s;
 }
 .bar-played {
   background: var(--accent);

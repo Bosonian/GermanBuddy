@@ -11,24 +11,26 @@ export const RATE = 24000;
 export function findGaps(x, { dropDb = 40, minLen = 0.07, frame = 0.01 } = {}) {
   const h = Math.round(frame * RATE);
   const n = Math.floor(x.length / h);
-  const db = new Float32Array(n);
-  let peak = -200;
+  const power = new Float64Array(n);
+  let peak = 1e-20;
   for (let i = 0; i < n; i++) {
     let s = 0;
-    for (let k = i * h; k < (i + 1) * h; k++) s += x[k] * x[k];
-    db[i] = 10 * Math.log10(s / h + 1e-12);
-    peak = Math.max(peak, db[i]);
+    const end = (i + 1) * h;
+    for (let k = i * h; k < end; k++) s += x[k] * x[k];
+    const p = s / h + 1e-12;
+    power[i] = p;
+    if (p > peak) peak = p;
   }
-  const threshold = peak - dropDb;
+  const threshold = peak * 10 ** (-dropDb / 10);
   let first = 0;
-  while (first < n && db[first] < threshold) first++;
+  while (first < n && power[first] < threshold) first++;
   let last = n - 1;
-  while (last > first && db[last] < threshold) last--;
+  while (last > first && power[last] < threshold) last--;
   const gaps = [];
   for (let i = first; i <= last; ) {
-    if (db[i] < threshold) {
+    if (power[i] < threshold) {
       let j = i;
-      while (j <= last && db[j] < threshold) j++;
+      while (j <= last && power[j] < threshold) j++;
       if ((j - i) * frame >= minLen) gaps.push({ s: i * frame, e: j * frame, len: (j - i) * frame });
       i = j;
     } else i++;
@@ -84,8 +86,25 @@ export function matchBoundaries(found, fractions, { tol = 0.12, minSentence = 0.
 
 /** Leading and trailing silence of a piece, in seconds (frames below its peak minus 40 dB). */
 export function silentEdges(x) {
-  const f = findGaps(x, { minLen: 0 });
-  return { lead: f.onset, trail: x.length / RATE - f.offset };
+  const frame = 0.01;
+  const h = Math.round(frame * RATE);
+  const n = Math.floor(x.length / h);
+  const power = new Float64Array(n);
+  let peak = 1e-20;
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    const end = (i + 1) * h;
+    for (let k = i * h; k < end; k++) s += x[k] * x[k];
+    const p = s / h + 1e-12;
+    power[i] = p;
+    if (p > peak) peak = p;
+  }
+  const threshold = peak * 1e-4; // -40 dB
+  let first = 0;
+  while (first < n && power[first] < threshold) first++;
+  let last = n - 1;
+  while (last > first && power[last] < threshold) last--;
+  return { lead: first * frame, trail: x.length / RATE - (last + 1) * frame };
 }
 
 /** Shortens the silence at the start and end of a piece to at most `keepLead` / `keepTrail` seconds. */

@@ -23,6 +23,7 @@ const ui = {
   reading: $('reading'),
   editButton: $('edit-button'),
   clearButton: $('clear-button'),
+  player: document.querySelector('.player'),
   bar: $('progress-bar'),
   barReady: $('bar-ready'),
   barPlayed: $('bar-played'),
@@ -346,9 +347,25 @@ engine.onFallback = (reason) => {
 // ---- text box and reading view ---------------------------------------------
 
 let loadedText = null; // the text the reader currently holds
+let sentenceEls = []; // cached <span class="sentence"> elements for O(1) highlight updates
+
+function countWords(s) {
+  let count = 0;
+  let inWord = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    const space = c <= 32 || c === 160 || (c >= 0x2000 && c <= 0x200b) || c === 0x3000 || c === 0xfeff;
+    if (space) inWord = false;
+    else if (!inWord) {
+      inWord = true;
+      count++;
+    }
+  }
+  return count;
+}
 
 function updateWordCount() {
-  const words = ui.text.value.trim().split(/\s+/).filter(Boolean).length;
+  const words = countWords(ui.text.value);
   ui.wordCount.textContent = words ? `${words.toLocaleString()} word${words === 1 ? '' : 's'}` : '';
 }
 
@@ -378,6 +395,7 @@ function showReading() {
 
 function renderReading(sentences) {
   const fragment = document.createDocumentFragment();
+  sentenceEls = new Array(sentences.length);
   let paragraph = null;
   sentences.forEach((s, i) => {
     if (!paragraph || sentences[i - 1].para !== s.para) {
@@ -388,8 +406,10 @@ function renderReading(sentences) {
     span.className = 'sentence';
     span.dataset.index = i;
     span.textContent = s.text;
+    sentenceEls[i] = span;
     paragraph.append(span, ' ');
   });
+  highlighted = null;
   ui.reading.replaceChildren(fragment);
 }
 
@@ -418,6 +438,8 @@ ui.editButton.addEventListener('click', showEditor);
 ui.clearButton.addEventListener('click', () => {
   reader.load([]);
   loadedText = null;
+  sentenceEls = [];
+  highlighted = null;
   ui.text.value = '';
   updateWordCount();
   ui.reading.replaceChildren();
@@ -471,6 +493,7 @@ function askToReplace(what, { onReplace, onKeep }) {
 // source works at a time: each new one gets the next number, and older ones stop.
 const sourceUi = { status: $('source-status'), statusText: $('source-status-text'), cancel: $('source-cancel') };
 let sourceRun = 0;
+let activeSource = null; // 'pdf' | 'epub' | 'link' | null
 
 // ---- Open PDF (src/pdf/) ----
 // The PDF code and its 5 MB reader are fetched only when a PDF is opened.
@@ -488,7 +511,10 @@ const pdfDeps = {
 let pdfCode = null;
 async function openPdfFile(file) {
   const run = ++sourceRun;
+  activeSource = 'pdf';
   cancelLink(); // only one source at a time
+  await stopEpubQuietly();
+  if (run !== sourceRun) return;
   let code;
   try {
     code = await (pdfCode ??= import('./pdf/open-pdf.js'));
@@ -497,7 +523,7 @@ async function openPdfFile(file) {
     if (run === sourceRun) showMessage('The PDF reader could not be loaded. Please check the internet connection and try again.');
     return;
   }
-  if (run === sourceRun) code.openPdf(file, pdfDeps); // (unless a link was asked for meanwhile)
+  if (run === sourceRun) code.openPdf(file, pdfDeps); // (unless another source was asked for meanwhile)
 }
 pdfUi.button.addEventListener('click', () => pdfUi.file.click());
 pdfUi.file.addEventListener('change', () => {
@@ -505,7 +531,7 @@ pdfUi.file.addEventListener('change', () => {
   pdfUi.file.value = ''; // so the same file can be chosen again
   if (file) openPdfFile(file);
 });
-/** A link is starting: a PDF being read (or its pending question) is dropped without a word. */
+/** Another source is starting: a PDF being read (or its pending question) is dropped without a word. */
 async function stopPdfQuietly() {
   try {
     (await pdfCode)?.stopPdfQuietly(pdfDeps);
@@ -513,11 +539,73 @@ async function stopPdfQuietly() {
     /* the PDF code never loaded, so no PDF is being read */
   }
 }
+// ---- end of Open PDF ----
+
+// ---- Open EPUB (src/epub/) ----
+// The EPUB code and fflate (~8 KB gzipped) are fetched only when an EPUB is opened or dropped.
+const epubUi = { button: $('epub-button'), file: $('epub-file') };
+const epubDeps = {
+  status: sourceUi.status,
+  statusText: sourceUi.statusText,
+  focusAfter: epubUi.button,
+  showMessage,
+  hideMessage,
+  askToReplace,
+  hasText: () => ui.text.value.trim() !== '',
+  putText: putSourceText,
+};
+let epubCode = null;
+async function openEpubFile(file) {
+  const run = ++sourceRun;
+  activeSource = 'epub';
+  cancelLink(); // only one source at a time
+  await stopPdfQuietly();
+  if (run !== sourceRun) return;
+  let code;
+  try {
+    code = await (epubCode ??= import('./epub/open-epub.js'));
+  } catch {
+    epubCode = null; // try loading again next time
+    if (run === sourceRun) showMessage('The EPUB reader could not be loaded. Please check the internet connection and try again.');
+    return;
+  }
+  if (run === sourceRun) code.openEpub(file, epubDeps);
+}
+epubUi.button.addEventListener('click', () => epubUi.file.click());
+epubUi.file.addEventListener('change', () => {
+  const file = epubUi.file.files[0];
+  epubUi.file.value = ''; // so the same file can be chosen again
+  if (file) openEpubFile(file);
+});
+/** Another source is starting: an EPUB being read (or its pending question) is dropped without a word. */
+async function stopEpubQuietly() {
+  try {
+    (await epubCode)?.stopEpubQuietly(epubDeps);
+  } catch {
+    /* the EPUB code never loaded, so no EPUB is being read */
+  }
+}
+// ---- end of Open EPUB ----
+
 sourceUi.cancel.addEventListener('click', async () => {
   if (linkRun !== null) stopLink();
+  else if (activeSource === 'epub') (await epubCode)?.stopEpub(epubDeps);
   else (await pdfCode)?.stopPdf(pdfDeps);
 });
 // A file dropped onto the text box is opened (otherwise the browser would leave the page to show it).
+// Routes EPUBs to the EPUB reader and PDFs (or unknown files) to the PDF reader.
+async function openDroppedFile(file) {
+  const isEpubName = /\.epub$/i.test(file.name || '') || file.type === 'application/epub+zip';
+  if (isEpubName) return openEpubFile(file);
+  try {
+    const head = new Uint8Array(await file.slice(0, 128).arrayBuffer());
+    const isZip = head.length >= 4 && head[0] === 0x50 && head[1] === 0x4b && (head[2] === 0x03 || head[2] === 0x05);
+    if (isZip && new TextDecoder('latin1').decode(head).includes('application/epub+zip')) return openEpubFile(file);
+  } catch {
+    /* fall through to PDF reader */
+  }
+  return openPdfFile(file);
+}
 const dragsFiles = (event) => Array.from(event.dataTransfer?.types ?? []).includes('Files');
 ui.text.addEventListener('dragover', (event) => {
   if (!dragsFiles(event)) return;
@@ -530,9 +618,8 @@ ui.text.addEventListener('drop', (event) => {
   if (!dragsFiles(event)) return;
   event.preventDefault();
   const file = event.dataTransfer.files[0];
-  if (file) openPdfFile(file);
+  if (file) openDroppedFile(file);
 });
-// ---- end of Open PDF ----
 
 // ---- Read a link (src/link/) ----
 // Your own helper server (the address and key in the studio link, Settings)
@@ -587,10 +674,11 @@ function stopLink() {
 
 async function readLinkFrom(input) {
   const run = ++sourceRun;
+  activeSource = 'link';
   linkRun = run;
   const current = () => linkRun === run;
   hideMessage();
-  await stopPdfQuietly(); // only one source at a time
+  await Promise.all([stopPdfQuietly(), stopEpubQuietly()]); // only one source at a time
   if (!current()) return;
   showLinkStatus(LINK_TEXT.fetching);
   let code;
@@ -916,6 +1004,13 @@ function fileSpeed() {
 }
 
 ui.download.addEventListener('click', () => {
+  if (!reader.complete) {
+    if (reader.buffered && !reader.prepareAll && !studioOnly) {
+      startModel();
+      reader.prepareFull();
+    }
+    return;
+  }
   const wav = reader.toWav();
   if (!wav) return;
   const name = (loadedText ?? '').trim().split(/\s+/).slice(0, 5).join(' ').replace(/[^\p{L}\p{N} ]/gu, '').trim() || 'reading';
@@ -932,45 +1027,67 @@ ui.download.addEventListener('click', () => {
 // ---- keeping the screen in sync --------------------------------------------
 
 let highlighted = null;
+let lastAriaPct = -1;
+
+function setText(el, text) {
+  if (el.textContent !== text) el.textContent = text;
+}
 
 function updateHighlight() {
   highlighted?.classList.remove('current');
   highlighted?.removeAttribute('aria-current');
-  highlighted = ui.reading.querySelector(`[data-index="${reader.current}"]`);
+  highlighted = sentenceEls[reader.current] ?? null;
   if (!highlighted || reader.state === 'idle') return;
   highlighted.classList.add('current');
   highlighted.setAttribute('aria-current', 'true');
   const box = highlighted.getBoundingClientRect();
-  const playerTop = document.querySelector('.player').getBoundingClientRect().top;
+  const playerTop = ui.player.getBoundingClientRect().top;
   if (box.top < 0 || box.bottom > playerTop) {
     const smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches;
     highlighted.scrollIntoView({ block: 'center', behavior: smooth ? 'smooth' : 'auto' });
   }
 }
 
+/** Fast path for 'time' events: GPU-composited scaleX only, zero layout or O(N) scans. */
+function updatePlayedBar() {
+  const pos = reader.position;
+  ui.barPlayed.style.transform = `scaleX(${pos})`;
+  const pct = Math.round(pos * 100);
+  if (pct !== lastAriaPct) {
+    lastAriaPct = pct;
+    ui.bar.setAttribute('aria-valuenow', pct);
+  }
+}
+
 function updateProgress() {
   const n = reader.sentences.length;
   const ready = reader.readyCount;
-  const playedPct = reader.position * 100;
-  ui.barPlayed.style.width = `${playedPct}%`;
-  ui.barReady.style.width = `${n ? (ready / n) * 100 : 0}%`;
-  ui.bar.setAttribute('aria-valuenow', Math.round(playedPct));
+  updatePlayedBar();
+  ui.barReady.style.transform = `scaleX(${n ? ready / n : 0})`;
   if (!n) {
-    ui.positionText.textContent = 'Nothing to read yet';
-    ui.preparedText.textContent = '';
+    setText(ui.positionText, 'Nothing to read yet');
+    setText(ui.preparedText, '');
   } else {
     const note = reader.switching ? ` · switching to ${voiceName(reader.voice)}…` : '';
-    ui.positionText.textContent = reader.state === 'waiting' ? WAIT_TEXT[ring.phase] ?? WAIT_TEXT.preparing : `Sentence ${reader.current + 1} of ${n}${note}`;
-    ui.preparedText.textContent = reader.complete ? 'All prepared' : `Prepared ${ready} of ${n}`;
+    setText(ui.positionText, reader.state === 'waiting' ? WAIT_TEXT[ring.phase] ?? WAIT_TEXT.preparing : `Sentence ${reader.current + 1} of ${n}${note}`);
+    const prepLabel = reader.complete
+      ? 'All prepared'
+      : reader.buffered && !reader.prepareAll
+        ? `Buffered ahead (${ready} of ${n})`
+        : `Prepared ${ready} of ${n}`;
+    setText(ui.preparedText, prepLabel);
   }
   const complete = reader.complete;
   const skipped = studioOnly ? reader.studioSkipped : 0; // sentences the studio could not make
-  ui.download.disabled = !complete || reader.mixedSpeeds || skipped > 0;
-  if (!n) ui.downloadText.textContent = '';
-  else if (complete && reader.mixedSpeeds) ui.downloadText.textContent = 'No file at this tempo with the studio voice';
-  else if (complete && skipped) ui.downloadText.textContent = `No file: the studio could not make ${skipped} sentence${skipped === 1 ? '' : 's'}`;
-  else if (!complete) ui.downloadText.textContent = `Preparing file: ${Math.floor((ready / n) * 100)}%`;
-  else ui.downloadText.textContent = fileSpeed() ? `File plays at about ${fileSpeed()}× speed` : '';
+  const canPrepareFull = n > 0 && !complete && reader.buffered && !reader.prepareAll && !studioOnly && !reader.mixedSpeeds;
+  setText(ui.download, canPrepareFull ? 'Prepare full audio' : 'Download audio');
+  ui.download.disabled = canPrepareFull ? false : !complete || reader.mixedSpeeds || skipped > 0;
+  if (!n) setText(ui.downloadText, '');
+  else if (complete && reader.mixedSpeeds) setText(ui.downloadText, 'No file at this tempo with the studio voice');
+  else if (complete && skipped) setText(ui.downloadText, `No file: the studio could not make ${skipped} sentence${skipped === 1 ? '' : 's'}`);
+  else if (canPrepareFull) setText(ui.downloadText, 'Buffering as you listen');
+  else if (!complete) setText(ui.downloadText, `Preparing file: ${Math.floor((ready / n) * 100)}%`);
+  else setText(ui.downloadText, fileSpeed() ? `File plays at about ${fileSpeed()}× speed` : '');
 }
 
 function updateState() {
@@ -1012,7 +1129,7 @@ async function removePreviousModel() {
     showMessage(`Removed the previous voice model (${Math.round(freed / 1e6)} MB) to free space on this device.`, { info: true });
   }
 }
-reader.addEventListener('time', updateProgress);
+reader.addEventListener('time', updatePlayedBar);
 reader.addEventListener('slow', () => {
   showMessage('This device prepares audio more slowly than it plays. Pause for a moment to let it get ahead, or lower the tempo.', { info: true });
 });

@@ -11,11 +11,12 @@ const TRACKING = /^(utm_[a-z0-9_]*|fbclid|gclid|dclid|gbraid|wbraid|msclkid|mc_c
 const VIDEO = ['youtube.com', 'youtu.be', 'youtube-nocookie.com', 'vimeo.com', 'twitch.tv', 'tiktok.com', 'dailymotion.com'];
 const AUDIO = ['open.spotify.com', 'podcasts.apple.com', 'music.apple.com', 'soundcloud.com', 'overcast.fm', 'pca.st', 'podcasts.google.com'];
 const LOGIN = ['x.com', 'twitter.com', 'facebook.com', 'fb.com', 'instagram.com', 'linkedin.com', 'threads.net'];
-const MEDIA = /\.(mp3|m4a|aac|wav|ogg|oga|opus|flac|mp4|m4v|webm|mov|mkv|avi|zip|gz|rar|7z|exe|dmg|pkg|apk|ipa|png|jpe?g|gif|webp|avif|heic|svg|docx?|pptx?|xlsx?|odt|epub)$/;
+const MEDIA = /\.(mp3|m4a|aac|wav|ogg|oga|opus|flac|mp4|m4v|webm|mov|mkv|avi|zip|gz|rar|7z|exe|dmg|pkg|apk|ipa|png|jpe?g|gif|webp|avif|heic|svg|docx?|pptx?|xlsx?|odt)$/;
 
 export const MESSAGES = {
   invalid: 'That does not look like a web address. Paste a link such as https://example.com/article.',
   pdf: 'This link is a PDF. Download it to your device, then use Open PDF.',
+  epub: 'This link is an EPUB book. Download it to your device, then use Open EPUB.',
   video: 'This is a video page, and it has no article to read. Hearshot reads written articles.',
   audio: 'This is a podcast or music page; it is already audio. Hearshot reads written articles.',
   media: 'That link is a file (a picture, a recording or a download), not a web page.',
@@ -55,6 +56,7 @@ export function classifyUrl(input) {
   if (host === 'docs.google.com' || host === 'drive.google.com') return no('gdoc');
   if (onSite(host, LOGIN)) return no('login-wall');
   if (/\.pdf$/.test(path)) return no('pdf');
+  if (/\.epub$/.test(path)) return no('epub');
   if (MEDIA.test(path)) return no('media');
   return { ok: true, kind: 'page', url };
 }

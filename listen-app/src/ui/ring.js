@@ -13,6 +13,7 @@ import { START, advance } from './wait.js';
 
 const LATE_AFTER = 1.5; // "Still preparing…" once the wait has lasted 1.5 x its estimate …
 const LATE_MIN_MS = 2000; // … and at least 2 s longer than it
+const RING_FRAME_MS = 32; // ~30 Hz (avoids 120 Hz SVG repaints on high-refresh phones)
 
 const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -56,7 +57,7 @@ export function createWaitRing(svg, { estimate, onPhase = () => {} }) {
   }
 
   function loop(now) {
-    step(now);
+    if (now - last >= RING_FRAME_MS) step(now);
     frame = requestAnimationFrame(loop);
   }
 
