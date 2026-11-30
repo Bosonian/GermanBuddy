@@ -12,8 +12,13 @@ const MOBILE_UA = /Android|iPhone|iPad|iPod|Mobile/i;
 /** True when running on a phone or tablet browser (works on main thread and in workers). */
 export function isMobileDevice(nav = globalThis.navigator) {
   if (!nav) return false;
-  if (typeof nav.userAgentData?.mobile === 'boolean') return nav.userAgentData.mobile;
-  return MOBILE_UA.test(nav.userAgent || '');
+  if (nav.userAgentData?.mobile === true) return true;
+  if (/Android/i.test(nav.userAgentData?.platform || '')) return true;
+  const ua = nav.userAgent || '';
+  if (MOBILE_UA.test(ua)) return true;
+  // iPadOS Safari reports a desktop Macintosh UA with multi-touch support.
+  if (/Macintosh/i.test(ua) && Number(nav.maxTouchPoints) > 1) return true;
+  return false;
 }
 
 /**

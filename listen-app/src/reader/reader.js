@@ -70,7 +70,6 @@ export const BUFFER_AHEAD_SECONDS = 90; // while playing/waiting: stay ~90 s ahe
 export const IDLE_AHEAD_SECONDS = 25; // before Play or while paused: warm ~25 s ahead
 export const KEEP_BEHIND_SECONDS = 60; // keep at least ~60 s behind the cursor when evicting
 export const MAX_BUFFER_BYTES = 32 * 1024 * 1024; // ~32 MB (~11 min of 24 kHz 16-bit PCM)
-const TICK_MIN_MS = 32; // ~30 Hz sentence check (avoids 120 Hz wakeups on high-refresh phones)
 const TIME_EMIT_MS = 66; // ~15 Hz progress-bar updates during continuous playback
 const RATE = 24000;
 // For the waiting ring only: finding a sentence's phonemes before its call
@@ -103,7 +102,6 @@ export class Reader extends EventTarget {
   #modelAbsentAt = -Infinity; // last time waitMs() saw the voice model not loaded
   #segVersion = 0; // bumps whenever segments change (invalidates O(1) counts cache)
   #countsCache = null;
-  #lastTickAt = 0;
   #lastTimeEmitAt = 0;
 
   constructor(engine, {
@@ -673,10 +671,7 @@ export class Reader extends EventTarget {
   #loop = (now = performance.now()) => {
     this.frame = null;
     if (this.state !== 'playing') return;
-    if (now - this.#lastTickAt >= TICK_MIN_MS) {
-      this.#lastTickAt = now;
-      this.#tick(now);
-    }
+    this.#tick(now);
     this.frame = requestAnimationFrame(this.#loop);
   };
 
@@ -857,6 +852,10 @@ export class Reader extends EventTarget {
           break;
         }
       }
+      if (start < 0 && stale >= 0 && !this.isFresh(stale)) {
+        // Everything ahead is buffered, so redo the stale currently-heard sentence now.
+        start = stale;
+      }
       if (start < 0) {
         // Reached the end of the document from current (without hitting the buffer cap):
         // upgrade any quick "urgent" clips in the prepared tail so short texts finish cleanly.
@@ -972,6 +971,10 @@ export class Reader extends EventTarget {
           effects: style.shelfDb || style.gainDb ? { shelfDb: style.shelfDb, gainDb: style.gainDb } : null,
         };
 
+    // Capture delivery signatures BEFORE awaiting render, so toggling Expressive
+    // reading (or accent) mid-flight never tags old-delivery audio as fresh.
+    const clipSigs = indices.map((i) => this.#sig(i));
+
     let result;
     const startedAt = performance.now();
     const renders = call.spliced && !call.plain ? renderCount(deliveries[start]) : 1;
@@ -1021,7 +1024,7 @@ export class Reader extends EventTarget {
       for (const i of indices) this.single.add(i);
       return true;
     }
-    const clip = { pcm, offsets, first: call.first, last: call.last, voice, speed, plain: Boolean(call.plain), sigs: indices.map((i) => this.#sig(i)) };
+    const clip = { pcm, offsets, first: call.first, last: call.last, voice, speed, plain: Boolean(call.plain), sigs: clipSigs };
     const kept = callLength(phonemes, call.first, call.last);
     // One measurement per model call; the clip's listening time counts once.
     result.stats.forEach((s, k) => this.stats.push({ tokens: s.tokens, kept: k ? 0 : kept, ms: s.ms, seconds: k ? 0 : pcm.length / RATE, speed }));

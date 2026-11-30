@@ -77,16 +77,22 @@ function makeDoc(n) {
   return splitText(Array.from({ length: n }, (_, i) => `Sentence number ${i + 1} has several ordinary words.`).join('\n\n'));
 }
 
-test('device heuristics: mobile defaults to wasm with capped threads, desktop keeps webgpu', () => {
+test('device heuristics: phones and tablets default to wasm with capped threads, desktop keeps webgpu', () => {
   const s25 = { userAgentData: { mobile: true }, hardwareConcurrency: 8, userAgent: 'Mozilla/5.0 (Linux; Android 15; SM-S938B)' };
+  const androidTablet = { userAgentData: { mobile: false, platform: 'Android' }, hardwareConcurrency: 8, userAgent: 'Mozilla/5.0 (Linux; Android 14; SM-X910)' };
   const androidUaOnly = { hardwareConcurrency: 4, userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) Mobile' };
-  const desktop = { userAgentData: { mobile: false }, hardwareConcurrency: 12, userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' };
+  const ipadSafari = { hardwareConcurrency: 8, maxTouchPoints: 5, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15' };
+  const desktop = { userAgentData: { mobile: false, platform: 'Linux' }, hardwareConcurrency: 12, maxTouchPoints: 0, userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' };
 
   assert.equal(isMobileDevice(s25), true);
+  assert.equal(isMobileDevice(androidTablet), true);
   assert.equal(isMobileDevice(androidUaOnly), true);
+  assert.equal(isMobileDevice(ipadSafari), true);
   assert.equal(isMobileDevice(desktop), false);
 
   assert.equal(defaultWasmThreads(s25), 3); // 8 cores -> half = 4, capped at 3 on mobile
+  assert.equal(defaultWasmThreads(androidTablet), 3);
+  assert.equal(defaultWasmThreads(ipadSafari), 3);
   assert.equal(defaultWasmThreads(androidUaOnly), 2); // 4 cores -> 2
   assert.equal(defaultWasmThreads(desktop), 4); // desktop max 4
 
@@ -208,4 +214,65 @@ test('time events are throttled during continuous playback but fire immediately 
   }
   assert.ok(timeEvents <= 2, `expected throttled time events, got ${timeEvents}`);
   assert.equal(sentenceEvents, 0);
+});
+
+test('toggling expressive reading mid-flight tags completed clip with old signature and re-renders', async () => {
+  globalThis.Audio = FakeAudio;
+  let releaseFirst;
+  let renderCount = 0;
+  const engine = {
+    device: 'wasm',
+    dtype: 'uint8',
+    sampleRate: RATE,
+    async phonemize(texts) {
+      return texts.map((t) => (typeof t === 'string' ? 'a'.repeat(20) : t.parts.map(() => 'a'.repeat(20))));
+    },
+    async render({ phonemes, assemble }) {
+      renderCount++;
+      if (renderCount === 1) await new Promise((r) => (releaseFirst = r));
+      const count = assemble ? assemble.pauses.length : 1;
+      const samplesPerSent = RATE * 2;
+      const pcm = new Int16Array(samplesPerSent * count);
+      const offsets = Array.from({ length: count + 1 }, (_, k) => k * samplesPerSent);
+      return { assembled: true, pcm, offsets, method: 'plain', problem: '', tokens: phonemes.length, sampleRate: RATE, ms: 50 };
+    },
+  };
+  const reader = new Reader(engine, { idleAhead: 25, bufferAhead: 90 });
+  // A whispered quote whose delivery signature differs between expressive on vs off.
+  reader.load(splitText('She whispered, "Be very quiet now."'));
+  await settle(20);
+  assert.equal(renderCount, 1);
+
+  const oldSig = reader.signature(0);
+  reader.setExpressive(false); // toggle while first render is still in flight
+  const newSig = reader.signature(0);
+  assert.notEqual(oldSig, newSig);
+
+  releaseFirst();
+  await settle(60);
+
+  // Reader must have recognized the in-flight clip as stale and re-rendered with newSig.
+  assert.ok(renderCount >= 2, `expected re-render after expressive toggle, got ${renderCount}`);
+  assert.equal(reader.isFresh(0), true);
+  assert.equal(reader.segments[0].clip.sigs[0], newSig);
+});
+
+test('stale currently-heard sentence is still re-prepared once look-ahead buffer is full', async () => {
+  globalThis.Audio = FakeAudio;
+  const { engine } = makeEngine({ secondsPerSentence: 5 });
+  const reader = new Reader(engine, { idleAhead: 10, bufferAhead: 12, maxBufferBytes: Infinity });
+  reader.load(makeDoc(10));
+  await settle(60);
+
+  reader.play();
+  await settle(60);
+  assert.equal(reader.current, 0);
+  assert.equal(reader.loaded.voice, 'af_heart');
+
+  // Switch voice while sentence 0 is being heard: ahead sentences (1..3) fill bufferAhead (12s),
+  // and then stale sentence 0 MUST also be re-prepared in the new voice.
+  reader.setVoice('am_adam');
+  await settle(80);
+  assert.equal(reader.isFresh(0), true, 'stale heard sentence is re-prepared in new voice even when buffer ahead is full');
+  assert.equal(reader.segments[0].clip.voice, 'am_adam');
 });

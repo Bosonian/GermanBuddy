@@ -2,11 +2,15 @@
 //
 // Keeps rendered 16-bit PCM clips keyed by `lineId` across reloads and mobile
 // tab evictions so re-listening to a text never spends Colab compute units
-// twice. Silently returns null when IndexedDB is unavailable (e.g. Node tests
-// or restricted private browsing) and never throws on storage quota errors.
+// twice. Metadata ({ id, at, bytes }) lives in its own object store so `get`
+// bumps LRU timestamps without rewriting PCM and `prune` never reads PCM blobs.
+// Silently returns null when IndexedDB is unavailable (e.g. Node tests or
+// restricted private browsing) and never throws on storage quota errors.
 
 const DB_NAME = 'hearshot-studio-audio';
-const STORE = 'lines';
+const DB_VERSION = 2;
+const LINES_STORE = 'lines';
+const META_STORE = 'meta';
 export const MAX_CACHE_BYTES = 25 * 1024 * 1024; // ~25 MB (~8–9 min of 24 kHz 16-bit PCM)
 export const MAX_CACHE_ENTRIES = 400;
 
@@ -53,12 +57,20 @@ export function createStudioCache({ maxBytes = MAX_CACHE_BYTES, maxEntries = MAX
   function openDb() {
     if (!opening) {
       opening = new Promise((resolve, reject) => {
-        const req = idb.open(DB_NAME, 1);
-        req.onupgradeneeded = () => {
+        const req = idb.open(DB_NAME, DB_VERSION);
+        req.onupgradeneeded = (event) => {
           const db = req.result;
-          if (!db.objectStoreNames.contains(STORE)) {
-            const store = db.createObjectStore(STORE, { keyPath: 'id' });
-            store.createIndex('at', 'at');
+          // Recreate cleanly if upgrading from v1's combined store so stale
+          // records without metadata entries don't linger.
+          if (event.oldVersion === 1 && db.objectStoreNames.contains(LINES_STORE)) {
+            db.deleteObjectStore(LINES_STORE);
+          }
+          if (!db.objectStoreNames.contains(LINES_STORE)) {
+            db.createObjectStore(LINES_STORE, { keyPath: 'id' });
+          }
+          if (!db.objectStoreNames.contains(META_STORE)) {
+            const meta = db.createObjectStore(META_STORE, { keyPath: 'id' });
+            meta.createIndex('at', 'at');
           }
         };
         req.onsuccess = () => resolve(req.result);
@@ -72,21 +84,16 @@ export function createStudioCache({ maxBytes = MAX_CACHE_BYTES, maxEntries = MAX
   }
 
   async function prune(db) {
-    const tx = db.transaction(STORE, 'readwrite');
-    const store = tx.objectStore(STORE);
-    const meta = [];
-    await new Promise((resolve, reject) => {
-      const cursorReq = store.index('at').openCursor();
-      cursorReq.onsuccess = () => {
-        const cur = cursorReq.result;
-        if (!cur) return resolve();
-        meta.push({ id: cur.value.id, at: cur.value.at, bytes: cur.value.bytes });
-        cur.continue();
-      };
-      cursorReq.onerror = () => reject(cursorReq.error);
-    });
+    const tx = db.transaction([META_STORE, LINES_STORE], 'readwrite');
+    const metaStore = tx.objectStore(META_STORE);
+    const linesStore = tx.objectStore(LINES_STORE);
+    // Only tiny metadata records are read here; PCM blobs stay untouched on disk.
+    const meta = await reqPromise(metaStore.index('at').getAll());
     const toDrop = selectEvictions(meta, { maxBytes, maxEntries });
-    for (const id of toDrop) store.delete(id);
+    for (const id of toDrop) {
+      metaStore.delete(id);
+      linesStore.delete(id);
+    }
     await txDone(tx);
   }
 
@@ -94,12 +101,11 @@ export function createStudioCache({ maxBytes = MAX_CACHE_BYTES, maxEntries = MAX
     async get(id) {
       try {
         const db = await openDb();
-        const tx = db.transaction(STORE, 'readwrite');
-        const store = tx.objectStore(STORE);
-        const rec = await reqPromise(store.get(id));
+        const tx = db.transaction([LINES_STORE, META_STORE], 'readwrite');
+        const rec = await reqPromise(tx.objectStore(LINES_STORE).get(id));
         if (!rec || !rec.pcm) return null;
-        // Refresh LRU timestamp in the same transaction.
-        store.put({ ...rec, at: Date.now() });
+        // Touch only the tiny metadata record — never rewrite the PCM blob.
+        tx.objectStore(META_STORE).put({ id, at: Date.now(), bytes: rec.pcm.byteLength });
         await txDone(tx);
         return new Int16Array(rec.pcm);
       } catch {
@@ -112,8 +118,9 @@ export function createStudioCache({ maxBytes = MAX_CACHE_BYTES, maxEntries = MAX
       try {
         const db = await openDb();
         const buf = pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength);
-        const tx = db.transaction(STORE, 'readwrite');
-        tx.objectStore(STORE).put({ id, pcm: buf, bytes: buf.byteLength, at: Date.now() });
+        const tx = db.transaction([LINES_STORE, META_STORE], 'readwrite');
+        tx.objectStore(LINES_STORE).put({ id, pcm: buf });
+        tx.objectStore(META_STORE).put({ id, at: Date.now(), bytes: buf.byteLength });
         await txDone(tx);
         await prune(db);
       } catch {

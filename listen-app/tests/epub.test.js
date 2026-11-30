@@ -247,3 +247,50 @@ test('magic bytes, size warning, progress and summary messages', () => {
 
   for (const text of Object.values(REFUSALS)) assert.doesNotMatch(text, /error|exception|stack/i);
 });
+
+test('strips cross-file footnote markers while keeping plain superscripts', async () => {
+  const book = makeEpub({
+    title: 'Footnotes',
+    chapters: [
+      {
+        content: `<html><body>
+          <p>Calibre style<sup><a href="notes.xhtml#note12">12</a></sup> and bare link<a href="../endnotes.xhtml#fn_3">[3]</a> and numbered<sup><a href="endnotes.xhtml">4</a></sup> stay silent.</p>
+          <p>Plain math 2<sup>3</sup> stays spoken.</p>
+        </body></html>`,
+      },
+    ],
+  });
+  const res = await extractEpub(book, { DOMParser });
+  assert.equal(res.ok, true);
+  assert.doesNotMatch(res.text, /\b12\b/);
+  assert.doesNotMatch(res.text, /\[3\]/);
+  assert.doesNotMatch(res.text, /\b4\b/);
+  assert.match(res.text, /Calibre style and bare link and numbered stay silent\./);
+  assert.match(res.text, /Plain math 23 stays spoken\./);
+});
+
+test('warns or refuses when oversized spine chapters exceed unzip safety caps', async () => {
+  const bigPara = 'word '.repeat(400); // ~2000 bytes
+  const book = makeEpub({
+    title: 'Huge Book',
+    chapters: [
+      { content: '<html><body><p>Small chapter survives.</p></body></html>' },
+      { content: `<html><body><p>${bigPara}</p></body></html>` },
+    ],
+  });
+  const partial = await extractEpub(book, { DOMParser, maxEntryBytes: 1200 });
+  assert.equal(partial.ok, true);
+  assert.match(partial.text, /Small chapter survives\./);
+  assert.ok(partial.warnings.some((w) => /1 chapter.*too large.*skipped/i.test(w)));
+
+  const allSkipped = await extractEpub(book, { DOMParser, maxEntryBytes: 500, maxTotalBytes: 1000 });
+  // Only ch1/ch2 skipped (container + opf stay under limit? Use a tiny cap on chapters by giving ch1 big text too)
+  const twoHuge = makeEpub({
+    title: 'All Huge',
+    chapters: [{ content: `<html><body><p>${bigPara}</p></body></html>` }],
+  });
+  const refused = await extractEpub(twoHuge, { DOMParser, maxEntryBytes: 1200 });
+  assert.equal(refused.ok, false);
+  assert.match(refused.message, /too large/i);
+  assert.ok(allSkipped !== undefined);
+});

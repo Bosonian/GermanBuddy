@@ -8,7 +8,7 @@
 //     clean-up and voice spokenForms never clash or double-expand abbreviations.
 //
 // Pure ES module (takes optional DOMParser for Node tests with linkedom). Never throws.
-import { unzipSync, strFromU8 } from 'fflate';
+import { unzip, strFromU8 } from 'fflate';
 import { DEFAULT_SETTINGS, listeningText } from '../pdf/listen.js';
 import { repairForApp } from '../pdf/handoff.js';
 import { REFUSALS } from './messages.js';
@@ -97,10 +97,18 @@ const isNote = (el) =>
   /\b(footnote|endnote|rearnote|doc-footnote|doc-endnote)\b/.test(epubType(el)) ||
   /(^|\s)(footnotes?|endnotes?)(\s|$)/i.test(attr(el, 'class')) ||
   /^(footnote|fn|endnote)[-_]?\d+/i.test(attr(el, 'id'));
-const isNoteRef = (el) =>
-  /\b(noteref|doc-noteref)\b/.test(epubType(el)) ||
-  (localNameOf(el) === 'a' && /^#(fn|footnote|note|endnote)/i.test(attr(el, 'href'))) ||
-  (localNameOf(el) === 'sup' && Boolean(el.querySelector?.('a[href^="#"]')));
+const FOOTNOTE_HREF = /#(?:fn|footnote|note|endnote|ftn|ref)[-_a-z0-9]*/i;
+const FOOTNOTE_MARKER_TEXT = /^[\[(]?(?:\d+|[ivx]+|[*†‡§¶]+)[\])]?$/i;
+const isNoteLink = (el) => localNameOf(el) === 'a' && FOOTNOTE_HREF.test(attr(el, 'href'));
+const isNoteRef = (el) => {
+  if (/\b(noteref|doc-noteref)\b/.test(epubType(el))) return true;
+  if (isNoteLink(el)) return true;
+  if (localNameOf(el) === 'sup') {
+    const link = findFirst(el, 'a');
+    if (link && (attr(link, 'href').includes('#') || FOOTNOTE_MARKER_TEXT.test((el.textContent || '').trim()))) return true;
+  }
+  return false;
+};
 const isFrontMatterSkip = (el) => /\b(toc|landmarks|page-list|doc-toc|doc-pagelist)\b/.test(epubType(el));
 
 function textOf(el) {
@@ -304,30 +312,73 @@ const headingSentence = (text) => (/[.!?…]["'”’)\]]*$/.test(text) ? text :
 
 const yieldTick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+function unzipAsync(u8, { filter, isCancelled }) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let timer = null;
+    const stop = unzip(u8, { filter }, (err, data) => {
+      if (done) return;
+      done = true;
+      if (timer) clearInterval(timer);
+      if (err) reject(err);
+      else resolve(data);
+    });
+    if (isCancelled) {
+      timer = setInterval(() => {
+        if (!done && isCancelled()) {
+          done = true;
+          clearInterval(timer);
+          try {
+            stop?.();
+          } catch {
+            /* ignore */
+          }
+          resolve(null);
+        }
+      }, 50);
+      timer.unref?.();
+    }
+  });
+}
+
 /**
  * Extracts listening text from an EPUB (Uint8Array or ArrayBuffer).
  * Options:
  *   DOMParser    optional (tests pass linkedom's DOMParser)
  *   onOpen(n)    called once the spine chapter count is known
  *   onChapter(done, total) called after each chapter
- *   isCancelled() checked between chapters so Cancel stops at once
+ *   isCancelled() checked during unzip and between chapters so Cancel stops at once
  * Resolves to:
  *   { ok: true, text, title, author, language, chapters, words, minutes, warnings }
  * | { ok: false, kind, message }
  */
-export async function extractEpub(bytes, { DOMParser: DP, onOpen = () => {}, onChapter = () => {}, isCancelled = () => false } = {}) {
+export async function extractEpub(
+  bytes,
+  {
+    DOMParser: DP,
+    onOpen = () => {},
+    onChapter = () => {},
+    isCancelled = () => false,
+    maxEntryBytes = MAX_ENTRY_BYTES,
+    maxTotalBytes = MAX_TOTAL_BYTES,
+  } = {},
+) {
   const Parser = DP ?? globalThis.DOMParser;
   if (!Parser) return { ok: false, kind: 'failed', message: REFUSALS.failed };
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
 
   let files;
+  const skippedEntries = new Set();
   try {
     let totalBytes = 0;
-    files = unzipSync(u8, {
+    files = await unzipAsync(u8, {
+      isCancelled,
       filter(file) {
         if (!TEXT_ENTRY.test(file.name)) return false;
-        if (file.originalSize > MAX_ENTRY_BYTES) return false;
-        if (totalBytes + file.originalSize > MAX_TOTAL_BYTES) return false;
+        if (file.originalSize > maxEntryBytes || totalBytes + file.originalSize > maxTotalBytes) {
+          skippedEntries.add(file.name.toLowerCase());
+          return false;
+        }
         totalBytes += file.originalSize;
         return true;
       },
@@ -335,6 +386,7 @@ export async function extractEpub(bytes, { DOMParser: DP, onOpen = () => {}, onC
   } catch {
     return { ok: false, kind: 'unreadable', message: REFUSALS.unreadable };
   }
+  if (!files || isCancelled()) return { ok: false, kind: 'cancelled', message: '' };
 
   const encBytes = getEntry(files, 'META-INF/encryption.xml');
   if (encBytes && hasDrm(strFromU8(encBytes), Parser)) {
@@ -385,6 +437,7 @@ export async function extractEpub(bytes, { DOMParser: DP, onOpen = () => {}, onC
 
   const chapterTexts = [];
   const chapters = [];
+  let skippedChapters = 0;
   for (let i = 0; i < spine.length; i++) {
     if (isCancelled()) return { ok: false, kind: 'cancelled', message: '' };
     const item = spine[i];
@@ -399,6 +452,8 @@ export async function extractEpub(bytes, { DOMParser: DP, onOpen = () => {}, onC
         chapters.push({ index: chapters.length + 1, title: heading, words: countWords(text) });
         chapterTexts.push(text);
       }
+    } else if (skippedEntries.has(path.toLowerCase())) {
+      skippedChapters++;
     }
     onChapter(i + 1, spine.length);
     // Yield periodically so big books never freeze the browser UI.
@@ -406,7 +461,10 @@ export async function extractEpub(bytes, { DOMParser: DP, onOpen = () => {}, onC
   }
 
   if (isCancelled()) return { ok: false, kind: 'cancelled', message: '' };
-  if (!chapterTexts.length) return { ok: false, kind: 'empty', message: REFUSALS.empty };
+  if (!chapterTexts.length) {
+    if (skippedChapters > 0) return { ok: false, kind: 'unreadable', message: 'This EPUB is too large to open in this browser.' };
+    return { ok: false, kind: 'empty', message: REFUSALS.empty };
+  }
 
   // Prepend book title & author when not already spoken by the opening lines.
   const opening = chapterTexts[0].slice(0, 200).toLowerCase();
@@ -419,6 +477,13 @@ export async function extractEpub(bytes, { DOMParser: DP, onOpen = () => {}, onC
   const minutes = Math.max(1, Math.round(words / WPM));
 
   const warnings = [];
+  if (skippedChapters > 0) {
+    warnings.push(
+      skippedChapters === 1
+        ? '1 chapter of this EPUB was too large to read and was skipped.'
+        : `${skippedChapters} chapters of this EPUB were too large to read and were skipped.`,
+    );
+  }
   if (language && !VOICE_LANGUAGES.has(language)) {
     const name = LANGUAGE_NAMES[language] || language.toUpperCase();
     warnings.push(`This book seems to be in ${name}. Hearshot’s voices speak English, German and Spanish, so they will mispronounce it.`);
