@@ -106,7 +106,9 @@ async function read(file, deps, run) {
 function place(result, title, deps, run) {
   if (current !== run) return;
   current = null;
-  const headings = result.chapters.map((c) => c.title).filter(Boolean);
+  const headings = result.chapters
+    .filter((c) => c.title)
+    .map((c) => (typeof c.ratio === 'number' ? { title: c.title, ratio: c.ratio } : c.title));
   deps.putText(result.text, { title, headings });
   deps.showMessage(
     resultMessage({

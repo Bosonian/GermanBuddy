@@ -67,7 +67,14 @@ m.norm_loudness = lambda wav, sr, target_lufs=-27: np.asarray(_norm(wav, sr, tar
 stamp("voice model loaded")
 from transformers import pipeline
 # Run Whisper in fp16 on CUDA Tensor Cores (~2x faster guard, half VRAM).
-asr_pipe = pipeline("automatic-speech-recognition", model=path_asr, device=0, torch_dtype=torch.float16)
+# Transformers 5.x uses `dtype=`; older 4.x uses `torch_dtype=`.
+try:
+    asr_pipe = pipeline("automatic-speech-recognition", model=path_asr, device=0, dtype=torch.float16)
+except TypeError:
+    try:
+        asr_pipe = pipeline("automatic-speech-recognition", model=path_asr, device=0, torch_dtype=torch.float16)
+    except TypeError:
+        asr_pipe = pipeline("automatic-speech-recognition", model=path_asr, device=0)
 stamp(f"checker loaded ({src_asr})")
 
 conds = {}
@@ -132,7 +139,7 @@ def render(j):
         seed = int(j.get("seed", 1)) + (500 if attempt == 2 else 0)
         torch.manual_seed(seed); torch.cuda.manual_seed_all(seed); m.conds = voice(j["voice"])
         t = time.time()
-        with torch.inference_mode():
+        with torch.no_grad():
             w = m.generate(j["text"]).squeeze(0).cpu().numpy().astype(np.float32)
         dt = time.time() - t
         core, max_gap = audio_metrics(w, m.sr)
@@ -142,7 +149,7 @@ def render(j):
                               core=core, max_gap=max_gap, heard="", ok=False, why=fast_err))
             continue
         a16 = to_16k(w, m.sr)
-        with torch.inference_mode():
+        with torch.no_grad():
             heard = asr_pipe({"raw": a16, "sampling_rate": 16000}, generate_kwargs={"max_new_tokens": 160})["text"].strip()
         g = guard(j, core, max_gap, heard); tries.append(dict(attempt=attempt, seed=seed, compute_s=round(dt, 2), audio_s=round(len(w) / m.sr, 2), **g))
         if g["ok"]: return w, tries
@@ -156,10 +163,13 @@ def write_wav(path, a, sr):
 # Pre-warm voice conditionals, CUDA kernels and Whisper so the first real line is fast.
 for _v in list(REFS): voice(_v)
 if conds:
-    m.conds = next(iter(conds.values()))
-    with torch.inference_mode():
-        _warm = m.generate("Hello there.").squeeze(0).cpu().numpy().astype(np.float32)
-        _ = asr_pipe({"raw": to_16k(_warm, m.sr), "sampling_rate": 16000}, generate_kwargs={"max_new_tokens": 16})
+    try:
+        m.conds = next(iter(conds.values()))
+        with torch.no_grad():
+            _warm = m.generate("Hello there.").squeeze(0).cpu().numpy().astype(np.float32)
+            _ = asr_pipe({"raw": to_16k(_warm, m.sr), "sampling_rate": 16000}, generate_kwargs={"max_new_tokens": 16})
+    except Exception as _e:
+        log(f"warmup skipped: {_e!r}")
 stamp("ready")
 json.dump(dict(stamps=stamps, gpu=torch.cuda.get_device_name(0), voice_model_from=src_voice, checker_from=src_asr,
                at=time.strftime("%Y-%m-%d %H:%M:%S")), open(f"{D}/status/ready.json", "w"))

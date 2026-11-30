@@ -60,29 +60,104 @@ const NUMBERED_HEADING = /^(?:[IVXLCDM]{1,6}|\d{1,3})[.:)]\s+\p{Lu}/u;
 
 /**
  * Finds chapter/section start indices in `sentences`.
- * Uses structured `knownHeadings` (from EPUB/PDF/article extraction) when
- * available, falling back to conservative chapter-heading detection for plain text.
- * Returns [{ title, index }].
+ * Uses structured `knownHeadings` (strings, or `{ title, ratio }` from EPUB
+ * extraction) when available, falling back to conservative chapter-heading
+ * detection for plain text. Returns [{ title, index }].
  */
 export function detectChapters(sentences, knownHeadings = []) {
   if (!sentences?.length) return [];
   const chapters = [];
 
   if (knownHeadings?.length) {
+    // Precompute full text of each paragraph's opening (handles multi-sentence
+    // headings like "Chapter II." + "PENDULUMS" split across two sentences).
+    const paraStarts = [];
+    const paraNorm = new Map();
+    const suffix = buildCharSuffix(sentences);
+    const totalChars = suffix[0] || 1;
+    for (let i = 0; i < sentences.length; i++) {
+      if (i > 0 && sentences[i].para === sentences[i - 1].para) continue;
+      paraStarts.push(i);
+      let combined = sentences[i].text;
+      let j = i + 1;
+      while (j < sentences.length && sentences[j].para === sentences[i].para && combined.length < 140) {
+        combined += ' ' + sentences[j].text;
+        j++;
+      }
+      paraNorm.set(i, normHeading(combined));
+    }
+
+    const indexAtRatio = (ratio) => {
+      const targetChar = Math.max(0, Math.min(1, ratio)) * totalChars;
+      let lo = 0;
+      let hi = sentences.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (totalChars - suffix[mid] < targetChar) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    };
+
+    const matchesAt = (i, target) => {
+      const sNorm = normHeading(sentences[i].text);
+      if (sNorm === target) return true;
+      const pNorm = paraNorm.get(i);
+      if (pNorm === undefined) return false;
+      if (pNorm === target) return true;
+      return target.length >= 4 && (sNorm.startsWith(target) || pNorm.startsWith(target));
+    };
+
     let cursor = 0;
-    for (const raw of knownHeadings) {
+    for (const entry of knownHeadings) {
+      const raw = typeof entry === 'string' ? entry : entry?.title;
+      const ratio = typeof entry === 'object' && typeof entry?.ratio === 'number' ? entry.ratio : null;
       const target = normHeading(raw);
       if (!target) continue;
-      for (let i = cursor; i < sentences.length; i++) {
-        const sNorm = normHeading(sentences[i].text);
-        const paraStart = i === 0 || sentences[i].para !== sentences[i - 1].para;
-        if (sNorm === target || (paraStart && target.length >= 4 && sNorm.startsWith(target))) {
-          if (!chapters.length || chapters.at(-1).index !== i) {
-            chapters.push({ title: displayHeading(raw), index: i });
+      let matched = -1;
+      if (ratio !== null && ratio > 0) {
+        const approx = indexAtRatio(ratio);
+        const window = Math.max(30, Math.round(sentences.length * 0.015));
+        const lo = Math.max(cursor, approx - window);
+        const hi = Math.min(sentences.length - 1, approx + window);
+        let bestDist = Infinity;
+        for (let i = lo; i <= hi; i++) {
+          if (matchesAt(i, target)) {
+            const dist = Math.abs(i - approx);
+            if (dist < bestDist) {
+              bestDist = dist;
+              matched = i;
+            }
           }
-          cursor = i + 1;
-          break;
         }
+        if (matched < 0) {
+          for (let i = hi + 1; i < sentences.length; i++) {
+            if (matchesAt(i, target)) {
+              matched = i;
+              break;
+            }
+          }
+        }
+        if (matched < 0 && approx >= cursor) {
+          // Heading text wasn't repeated literally in the chapter body: snap to the
+          // paragraph start nearest the chapter's known offset in the EPUB.
+          let p = approx;
+          while (p > cursor && sentences[p].para === sentences[p - 1].para) p--;
+          matched = p;
+        }
+      } else {
+        for (let i = cursor; i < sentences.length; i++) {
+          if (matchesAt(i, target)) {
+            matched = i;
+            break;
+          }
+        }
+      }
+      if (matched >= 0) {
+        if (!chapters.length || chapters.at(-1).index !== matched) {
+          chapters.push({ title: displayHeading(raw), index: matched });
+        }
+        cursor = matched + 1;
       }
     }
     if (chapters.length >= 2) return chapters;
@@ -113,6 +188,69 @@ export function currentChapterIndex(chapters, current) {
     else break;
   }
   return found;
+}
+
+/**
+ * Formats the "prepared" and "download" status lines cleanly so large books,
+ * uncached models, and Studio-only starts never look stuck at "Preparing file: 0%".
+ */
+export function formatPrepStatus({
+  total,
+  ready,
+  complete,
+  buffered,
+  prepareAll,
+  mixedSpeeds,
+  skipped = 0,
+  fileSpeed = '',
+  studioOnly = false,
+  studioState = 'off',
+  engineReady = false,
+  modelStarted = false,
+}) {
+  if (!total) return { preparedText: '', downloadText: '', canPrepareFull: false };
+
+  const canPrepareFull = !complete && buffered && !prepareAll && !studioOnly && !mixedSpeeds;
+  const readyStr = ready.toLocaleString();
+  const totalStr = total.toLocaleString();
+
+  let preparedText;
+  if (complete) preparedText = 'All prepared';
+  else if (studioOnly && studioState !== 'ready') {
+    preparedText = studioState === 'error' || studioState === 'unset' ? 'Studio not available' : 'Waiting for studio…';
+  } else if (!studioOnly && !engineReady) {
+    preparedText = modelStarted ? 'Loading voice model…' : 'Voice model not downloaded yet';
+  } else if (buffered && !prepareAll) {
+    preparedText = `Buffered ahead (${readyStr} of ${totalStr})`;
+  } else {
+    preparedText = `Prepared ${readyStr} of ${totalStr}`;
+  }
+
+  let downloadText;
+  if (complete && mixedSpeeds) downloadText = 'No file at this tempo with the studio voice';
+  else if (complete && skipped) downloadText = `No file: the studio could not make ${skipped} sentence${skipped === 1 ? '' : 's'}`;
+  else if (complete) downloadText = fileSpeed ? `File plays at about ${fileSpeed}× speed` : '';
+  else if (studioOnly) {
+    if (studioState === 'error' || studioState === 'unset') downloadText = 'Studio not available';
+    else if (studioState !== 'ready' || ready === 0) downloadText = 'Waiting for the studio…';
+    else downloadText = `Studio ready: ${readyStr} of ${totalStr}`;
+  } else if (!engineReady) {
+    downloadText = modelStarted ? 'Waiting for the voice model…' : 'Download the voice model or press Play to start';
+  } else if (canPrepareFull) {
+    downloadText = 'Buffering as you listen';
+  } else if (!prepareAll) {
+    downloadText = ready > 0 ? `Buffering ahead (${readyStr} of ${totalStr})` : 'Buffering ahead…';
+  } else {
+    const pct = (ready / total) * 100;
+    if (total >= 200) {
+      const pctLabel = ready > 0 && pct < 1 ? (pct < 0.1 ? '<0.1' : pct.toFixed(1)) : String(Math.floor(pct));
+      downloadText = `Preparing file: ${pctLabel}% (${readyStr} of ${totalStr})`;
+    } else {
+      downloadText = `Preparing file: ${Math.floor(pct)}%`;
+    }
+  }
+
+  return { preparedText, downloadText, canPrepareFull };
 }
 
 /**

@@ -9,6 +9,7 @@ import {
   buildCharSuffix,
   estimateRemainingSeconds,
   formatTimeLeft,
+  formatPrepStatus,
   sentenceIndexFromRatio,
   detectChapters,
   currentChapterIndex,
@@ -66,6 +67,26 @@ test('detectChapters matches structured headings from EPUB/PDF and finds active 
   assert.equal(currentChapterIndex(chapters, chapters[1].index + 1), 1);
 });
 
+test('detectChapters matches multi-sentence headings and skips printed TOC via ratio', () => {
+  const toc = 'Contents.\n\nChapter I. DAWN.\n\nChapter II. PENDULUMS.';
+  const ch1 = 'Chapter I. DAWN.\n\n' + 'Opening body sentence here. '.repeat(20);
+  const ch2 = 'Chapter II. PENDULUMS.\n\n' + 'Second chapter body sentence here. '.repeat(20);
+  const text = `${toc}\n\n${ch1}\n\n${ch2}`;
+  const sentences = splitText(text);
+  const ch1Ratio = text.indexOf(ch1) / text.length;
+  const ch2Ratio = text.indexOf(ch2) / text.length;
+  const chapters = detectChapters(sentences, [
+    { title: 'Chapter I. DAWN', ratio: ch1Ratio },
+    { title: 'Chapter II. PENDULUMS', ratio: ch2Ratio },
+  ]);
+  assert.equal(chapters.length, 2);
+  // Must land in the real chapters, NOT inside the front-matter Contents block!
+  assert.ok(chapters[0].index >= 3);
+  assert.equal(sentences[chapters[0].index].text, 'Chapter I. DAWN.');
+  assert.ok(chapters[1].index > chapters[0].index + 15);
+  assert.equal(sentences[chapters[1].index].text, 'Chapter II.');
+});
+
 test('detectChapters falls back to chapter headings on plain pasted text without false positives', () => {
   const plain = splitText('Chapter 1: Arrival.\n\nThe train stopped at noon. Rain fell.\n\nChapter 2: Departure.\n\nThey left at dawn.');
   const chapters = detectChapters(plain);
@@ -116,4 +137,75 @@ test('sleep timer: timed countdown and end-of-paragraph trigger cleanly', (t) =>
 
 test('createSessionStore returns null gracefully when indexedDB is absent', () => {
   assert.equal(createSessionStore({ idb: undefined }), null);
+});
+
+test('formatPrepStatus avoids misleading "Preparing file: 0%" across all states', () => {
+  // Uncached voice model before user taps Download or Play
+  const uncached = formatPrepStatus({
+    total: 16909, ready: 0, complete: false, buffered: false, prepareAll: false,
+    mixedSpeeds: false, engineReady: false, modelStarted: false,
+  });
+  assert.equal(uncached.preparedText, 'Voice model not downloaded yet');
+  assert.equal(uncached.downloadText, 'Download the voice model or press Play to start');
+  assert.equal(uncached.canPrepareFull, false);
+
+  // Model downloading / starting
+  const loading = formatPrepStatus({
+    total: 16909, ready: 0, complete: false, buffered: false, prepareAll: false,
+    mixedSpeeds: false, engineReady: false, modelStarted: true,
+  });
+  assert.equal(loading.preparedText, 'Loading voice model…');
+  assert.equal(loading.downloadText, 'Waiting for the voice model…');
+
+  // Actively filling look-ahead buffer on a huge book (11/16,909 would floor to 0%)
+  const filling = formatPrepStatus({
+    total: 16909, ready: 11, complete: false, buffered: false, prepareAll: false,
+    mixedSpeeds: false, engineReady: true, modelStarted: true,
+  });
+  assert.match(filling.preparedText, /Prepared 11 of 16,909/);
+  assert.match(filling.downloadText, /Buffering ahead \(11 of 16,909\)/);
+  assert.doesNotMatch(filling.downloadText, /0%/);
+
+  // Look-ahead buffer reached
+  const buffered = formatPrepStatus({
+    total: 16909, ready: 11, complete: false, buffered: true, prepareAll: false,
+    mixedSpeeds: false, engineReady: true, modelStarted: true,
+  });
+  assert.equal(buffered.canPrepareFull, true);
+  assert.equal(buffered.downloadText, 'Buffering as you listen');
+
+  // Explicit full-file preparation on a huge book shows sub-1% + sentence count
+  const fullBig = formatPrepStatus({
+    total: 16909, ready: 18, complete: false, buffered: false, prepareAll: true,
+    mixedSpeeds: false, engineReady: true, modelStarted: true,
+  });
+  assert.equal(fullBig.downloadText, 'Preparing file: 0.1% (18 of 16,909)');
+
+  const fullTiny = formatPrepStatus({
+    total: 16909, ready: 5, complete: false, buffered: false, prepareAll: true,
+    mixedSpeeds: false, engineReady: true, modelStarted: true,
+  });
+  assert.equal(fullTiny.downloadText, 'Preparing file: <0.1% (5 of 16,909)');
+
+  // Short text full-file preparation stays compact
+  const fullShort = formatPrepStatus({
+    total: 10, ready: 4, complete: false, buffered: false, prepareAll: true,
+    mixedSpeeds: false, engineReady: true, modelStarted: true,
+  });
+  assert.equal(fullShort.downloadText, 'Preparing file: 40%');
+
+  // Studio-only waiting & error states
+  const studioWait = formatPrepStatus({
+    total: 50, ready: 0, complete: false, buffered: false, prepareAll: false,
+    mixedSpeeds: false, studioOnly: true, studioState: 'starting',
+  });
+  assert.equal(studioWait.preparedText, 'Waiting for studio…');
+  assert.equal(studioWait.downloadText, 'Waiting for the studio…');
+
+  const studioErr = formatPrepStatus({
+    total: 50, ready: 0, complete: false, buffered: false, prepareAll: false,
+    mixedSpeeds: false, studioOnly: true, studioState: 'error',
+  });
+  assert.equal(studioErr.preparedText, 'Studio not available');
+  assert.equal(studioErr.downloadText, 'Studio not available');
 });
