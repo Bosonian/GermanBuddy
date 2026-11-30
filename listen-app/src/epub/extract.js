@@ -310,6 +310,54 @@ export function hasDrm(encryptionXml, Parser) {
 
 const headingSentence = (text) => (/[.!?…]["'”’)\]]*$/.test(text) ? text : text.replace(/\s*[:;,–—-]+$/, '') + '.');
 
+/**
+ * Maps each spine XHTML path (lowercase) to its first table-of-contents label,
+ * reading EPUB 3 `nav` documents or EPUB 2 `toc.ncx` files. Helps books that
+ * style chapter titles with `<p class="...">` instead of `<h1>`–`<h6>`.
+ */
+function extractTocByPath(files, manifest, baseDir, Parser) {
+  const byPath = new Map();
+  const dirOf = (p) => (p.includes('/') ? p.replace(/[^/]+$/, '') : '');
+  const add = (dir, href, rawLabel) => {
+    const label = String(rawLabel ?? '').replace(/\s+/g, ' ').trim();
+    if (!href || !label) return;
+    const key = resolveZipPath(dir, href).toLowerCase();
+    if (key && !byPath.has(key)) byPath.set(key, label);
+  };
+
+  for (const item of manifest.values()) {
+    if (!item.props.includes('nav')) continue;
+    const navPath = resolveZipPath(baseDir, item.href);
+    const bytes = getEntry(files, navPath);
+    if (!bytes) continue;
+    const doc = parseChapter(Parser, strFromU8(bytes), item.type);
+    const navs = findAll(doc, 'nav');
+    const tocNav = navs.find((n) => /\btoc\b/.test(epubType(n))) || navs[0];
+    if (!tocNav) continue;
+    const navDir = dirOf(navPath);
+    for (const a of findAll(tocNav, 'a')) add(navDir, attr(a, 'href'), a.textContent);
+    if (byPath.size) return byPath;
+  }
+
+  for (const item of manifest.values()) {
+    if (!item.type.includes('ncx') && !/\.ncx$/i.test(item.href)) continue;
+    const ncxPath = resolveZipPath(baseDir, item.href);
+    const bytes = getEntry(files, ncxPath);
+    if (!bytes) continue;
+    const doc = parseXml(Parser, strFromU8(bytes));
+    const ncxDir = dirOf(ncxPath);
+    for (const point of findAll(doc, 'navpoint')) {
+      const label = findFirst(point, 'navlabel');
+      const text = (findFirst(label || point, 'text')?.textContent ?? '').trim();
+      const content = findFirst(point, 'content');
+      add(ncxDir, attr(content || {}, 'src'), text);
+    }
+    if (byPath.size) return byPath;
+  }
+
+  return byPath;
+}
+
 const yieldTick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 function unzipAsync(u8, { filter, isCancelled }) {
@@ -435,6 +483,7 @@ export async function extractEpub(
 
   onOpen(spine.length);
 
+  const tocByPath = extractTocByPath(files, manifest, baseDir, Parser);
   const chapterTexts = [];
   const chapters = [];
   let skippedChapters = 0;
@@ -448,7 +497,7 @@ export async function extractEpub(
       const blocks = htmlToBlocks(doc, { chapter: i + 1 });
       const text = repairForApp(listeningText(blocks, DEFAULT_SETTINGS)).trim();
       if (text) {
-        const heading = blocks.find((b) => b.type === 'heading')?.text || '';
+        const heading = blocks.find((b) => b.type === 'heading')?.text || tocByPath.get(path.toLowerCase()) || '';
         chapters.push({ index: chapters.length + 1, title: heading, words: countWords(text) });
         chapterTexts.push(text);
       }
@@ -473,6 +522,14 @@ export async function extractEpub(
   if (author && !opening.includes(author.toLowerCase())) head.push(`By ${author.replace(/\.$/, '')}.`);
 
   const text = [...head, ...chapterTexts].join('\n\n');
+  // Record each chapter's normalized position (0..1) in the joined text so the
+  // chapter jump menu can land on the real chapter even if front matter holds a
+  // printed table of contents with identical chapter titles.
+  let offset = head.length ? head.join('\n\n').length + 2 : 0;
+  for (let k = 0; k < chapters.length; k++) {
+    chapters[k].ratio = text.length ? offset / text.length : 0;
+    offset += chapterTexts[k].length + 2;
+  }
   const words = countWords(text);
   const minutes = Math.max(1, Math.round(words / WPM));
 

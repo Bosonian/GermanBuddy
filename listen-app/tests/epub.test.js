@@ -294,3 +294,62 @@ test('warns or refuses when oversized spine chapters exceed unzip safety caps', 
   assert.match(refused.message, /too large/i);
   assert.ok(allSkipped !== undefined);
 });
+
+test('falls back to toc.ncx and EPUB 3 nav titles when chapters use styled paragraphs instead of h1-h6', async () => {
+  // EPUB 2 with toc.ncx
+  const ncxBook = makeEpub({
+    title: 'Calibre Book',
+    chapters: [
+      { id: 'c1', href: 'text/part1.html', content: '<html><body><p class="zag">Chapter I. Dawn</p><p>The sun rose.</p></body></html>' },
+      { id: 'c2', href: 'text/part2.html', content: '<html><body><p class="zag">Chapter II. Dusk</p><p>The sun set.</p></body></html>' },
+      {
+        id: 'ncx',
+        href: 'toc.ncx',
+        type: 'application/x-dtbncx+xml',
+        inSpine: false,
+        content: `<?xml version="1.0" encoding="utf-8"?>
+          <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/">
+            <navMap>
+              <navPoint id="p1"><navLabel><text>Chapter I. Dawn</text></navLabel><content src="text/part1.html#top"/></navPoint>
+              <navPoint id="p1b"><navLabel><text>Subheading</text></navLabel><content src="text/part1.html#sub"/></navPoint>
+              <navPoint id="p2"><navLabel><text>Chapter II. Dusk</text></navLabel><content src="text/part2.html"/></navPoint>
+            </navMap>
+          </ncx>`,
+      },
+    ],
+  });
+  const r1 = await extractEpub(ncxBook, { DOMParser });
+  assert.equal(r1.ok, true);
+  assert.deepEqual(
+    r1.chapters.map((c) => c.title),
+    ['Chapter I. Dawn', 'Chapter II. Dusk'],
+  );
+  assert.ok(r1.chapters[1].ratio > r1.chapters[0].ratio);
+
+  // EPUB 3 with nav document
+  const navBook = makeEpub({
+    title: 'EPUB3 Book',
+    chapters: [
+      {
+        id: 'nav',
+        href: 'nav.xhtml',
+        props: 'nav',
+        inSpine: false,
+        content: `<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+          <nav epub:type="toc"><ol>
+            <li><a href="ch1.xhtml">Part One</a></li>
+            <li><a href="ch2.xhtml#sec">Part Two</a></li>
+          </ol></nav>
+        </body></html>`,
+      },
+      { id: 'c1', href: 'ch1.xhtml', content: '<html xmlns="http://www.w3.org/1999/xhtml"><body><p class="t">Part One</p><p>Hello.</p></body></html>' },
+      { id: 'c2', href: 'ch2.xhtml', content: '<html xmlns="http://www.w3.org/1999/xhtml"><body><p class="t">Part Two</p><p>Goodbye.</p></body></html>' },
+    ],
+  });
+  const r2 = await extractEpub(navBook, { DOMParser });
+  assert.equal(r2.ok, true);
+  assert.deepEqual(
+    r2.chapters.map((c) => c.title),
+    ['Part One', 'Part Two'],
+  );
+});

@@ -11,6 +11,7 @@ import {
   buildCharSuffix,
   estimateRemainingSeconds,
   formatTimeLeft,
+  formatPrepStatus,
   sentenceIndexFromRatio,
   detectChapters,
   currentChapterIndex,
@@ -278,11 +279,13 @@ async function checkModel({ notice, switching = false } = {}) {
     ui.modelCard.hidden = false;
   }
   if (notice) showMessage(notice, { info: true });
+  updateProgress();
 }
 
 function startModel() {
   if (modelStarted || studioOnly) return;
   modelStarted = true;
+  updateProgress();
   const run = modelRun;
   hideMessage();
   const cached = plan?.cached;
@@ -309,6 +312,7 @@ function startModel() {
       download = null;
       ui.modelCard.hidden = true;
       updateStatus();
+      updateProgress();
     })
     .catch((error) => {
       if (run !== modelRun || error.phase === 'cancelled') return;
@@ -330,6 +334,7 @@ function restartModel(options) {
 function showModelError(error) {
   modelStarted = false;
   ui.modelCard.hidden = true;
+  updateProgress();
   const offline = navigator.onLine === false || /fetch|network|load failed/i.test(error?.message ?? '');
   const text = offline
     ? 'Couldn’t download the voice model. Please check your internet connection and try again. (It only needs to download once.)'
@@ -1126,16 +1131,22 @@ ui.studioOnly.addEventListener('change', () => {
   settings.set('studioOnly', ui.studioOnly.checked ? 'on' : 'off');
   applyStudioOnly();
   updateStudio();
+  updateProgress();
 });
 ui.studio.addEventListener('change', () => {
   settings.set('studio', ui.studio.checked ? 'on' : 'off');
   configureStudio(true);
+  updateProgress();
 });
 ui.studioLink.addEventListener('change', () => {
   settings.set('studioLink', ui.studioLink.value.trim());
   configureStudio(true);
+  updateProgress();
 });
-studio.addEventListener('change', updateStudio);
+studio.addEventListener('change', () => {
+  updateStudio();
+  updateProgress();
+});
 reader.addEventListener('generated', updateStudio);
 
 const savedVoice = settings.get('voice', DEFAULT_VOICE);
@@ -1329,6 +1340,22 @@ function updatePlayedBar() {
 function updateProgress() {
   const n = reader.sentences.length;
   const ready = reader.readyCount;
+  const complete = reader.complete;
+  const skipped = studioOnly ? reader.studioSkipped : 0; // sentences the studio could not make
+  const prep = formatPrepStatus({
+    total: n,
+    ready,
+    complete,
+    buffered: reader.buffered,
+    prepareAll: reader.prepareAll,
+    mixedSpeeds: reader.mixedSpeeds,
+    skipped,
+    fileSpeed: fileSpeed(),
+    studioOnly,
+    studioState: studio.state,
+    engineReady: Boolean(engine.device),
+    modelStarted,
+  });
   updatePlayedBar();
   ui.barReady.style.transform = `scaleX(${n ? ready / n : 0})`;
   if (!n) {
@@ -1339,24 +1366,11 @@ function updateProgress() {
     const left = formatTimeLeft(estimateRemainingSeconds(charSuffix, reader.current, reader.tempo));
     const leftPart = left ? ` · ${left}` : '';
     setText(ui.positionText, reader.state === 'waiting' ? WAIT_TEXT[ring.phase] ?? WAIT_TEXT.preparing : `Sentence ${reader.current + 1} of ${n}${leftPart}${note}`);
-    const prepLabel = reader.complete
-      ? 'All prepared'
-      : reader.buffered && !reader.prepareAll
-        ? `Buffered ahead (${ready} of ${n})`
-        : `Prepared ${ready} of ${n}`;
-    setText(ui.preparedText, prepLabel);
+    setText(ui.preparedText, prep.preparedText);
   }
-  const complete = reader.complete;
-  const skipped = studioOnly ? reader.studioSkipped : 0; // sentences the studio could not make
-  const canPrepareFull = n > 0 && !complete && reader.buffered && !reader.prepareAll && !studioOnly && !reader.mixedSpeeds;
-  setText(ui.download, canPrepareFull ? 'Prepare full audio' : 'Download audio');
-  ui.download.disabled = canPrepareFull ? false : !complete || reader.mixedSpeeds || skipped > 0;
-  if (!n) setText(ui.downloadText, '');
-  else if (complete && reader.mixedSpeeds) setText(ui.downloadText, 'No file at this tempo with the studio voice');
-  else if (complete && skipped) setText(ui.downloadText, `No file: the studio could not make ${skipped} sentence${skipped === 1 ? '' : 's'}`);
-  else if (canPrepareFull) setText(ui.downloadText, 'Buffering as you listen');
-  else if (!complete) setText(ui.downloadText, `Preparing file: ${Math.floor((ready / n) * 100)}%`);
-  else setText(ui.downloadText, fileSpeed() ? `File plays at about ${fileSpeed()}× speed` : '');
+  setText(ui.download, prep.canPrepareFull ? 'Prepare full audio' : 'Download audio');
+  ui.download.disabled = prep.canPrepareFull ? false : !complete || reader.mixedSpeeds || skipped > 0;
+  setText(ui.downloadText, prep.downloadText);
 }
 
 function updateState() {
