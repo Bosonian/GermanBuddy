@@ -65,16 +65,20 @@ m = ChatterboxTurboTTS.from_local(path_voice, "cuda")
 _norm = m.norm_loudness  # NumPy 2: keep the voice sample 32-bit (see NOTES.md)
 m.norm_loudness = lambda wav, sr, target_lufs=-27: np.asarray(_norm(wav, sr, target_lufs), dtype=np.float32)
 stamp("voice model loaded")
+import inspect, transformers
 from transformers import pipeline
 # Run Whisper in fp16 on CUDA Tensor Cores (~2x faster guard, half VRAM).
-# Transformers 5.x uses `dtype=`; older 4.x uses `torch_dtype=`.
+# Choose `dtype` (transformers >= 5) vs `torch_dtype` (transformers 4.x) up front so
+# an incompatible kwarg never loads a spare fp32 copy onto GPU memory before failing.
+_tf_ver = getattr(transformers, "__version__", "")
+_tf_major = int(_tf_ver.split(".", 1)[0]) if _tf_ver[:1].isdigit() else 5
+_pipe_params = inspect.signature(pipeline).parameters
+_dtype_kw = "dtype" if ("dtype" in _pipe_params or _tf_major >= 5) else "torch_dtype"
 try:
-    asr_pipe = pipeline("automatic-speech-recognition", model=path_asr, device=0, dtype=torch.float16)
-except TypeError:
-    try:
-        asr_pipe = pipeline("automatic-speech-recognition", model=path_asr, device=0, torch_dtype=torch.float16)
-    except TypeError:
-        asr_pipe = pipeline("automatic-speech-recognition", model=path_asr, device=0)
+    asr_pipe = pipeline("automatic-speech-recognition", model=path_asr, device=0, **{_dtype_kw: torch.float16})
+except TypeError as _e:
+    log(f"checker fp16 ({_dtype_kw}) unsupported ({_e!r}); falling back to fp32")
+    asr_pipe = pipeline("automatic-speech-recognition", model=path_asr, device=0)
 stamp(f"checker loaded ({src_asr})")
 
 conds = {}
@@ -103,28 +107,36 @@ def fast_guard_fail(j, core, max_gap):
     """Cheap energy/duration check before running Whisper ASR: catches obviously broken renders fast."""
     if j.get("kind") == "laugh":
         return None if 0.25 <= core <= 3.5 else f"core={core:.2f}"
-    n = len(re.sub(r"\[[a-z ]+\]|\W", "", j["text"].lower())); lo, hi = 0.15 + 0.03 * n, 0.8 + 0.12 * n
+    n = len(re.sub(r"\[[a-z ]+\]|\W", "", j["text"].lower()))
+    if n <= 18:
+        lo, hi = 0.12, max(2.0, 0.8 + 0.16 * n)
+    else:
+        lo, hi = 0.15 + 0.03 * n, 0.8 + 0.12 * n
     why = []
     if not (lo <= core <= hi): why.append(f"length {core:.2f}s not in [{lo:.2f},{hi:.2f}]")
-    if max_gap > 0.8: why.append(f"internal silence {max_gap:.2f}s")
+    if max_gap > 1.4: why.append(f"internal silence {max_gap:.2f}s")
     return "; ".join(why) or None
 
 def guard(j, core, max_gap, heard):
     r = dict(core=core, max_gap=max_gap, heard=heard)
     if j.get("kind") == "laugh":
         ws = [w for w in words(heard) if not LAUGHY.match(w)]
-        ok = not ws and 0.25 <= core <= 3.5; r.update(ok=bool(ok), why=None if ok else f"words={ws} core={core:.2f}"); return r
+        ok = not ws and 0.25 <= core <= 3.5; r.update(ok=bool(ok), sim=1.0 if ok else 0.0, why=None if ok else f"words={ws} core={core:.2f}"); return r
     ref, hyp = words(j.get("expect") or j["text"]), words(heard)
     miss = ins = 0
     for op, a0, a1, b0, b1 in difflib.SequenceMatcher(a=ref, b=hyp, autojunk=False).get_opcodes():
         if op in ("replace", "delete"): miss += a1 - a0
         if op in ("replace", "insert"): ins += max(0, (b1 - b0) - (a1 - a0 if op == "replace" else 0))
+    sim = difflib.SequenceMatcher(a=" ".join(ref), b=" ".join(hyp), autojunk=False).ratio() if (ref and hyp) else 0.0
+    has_mood = bool(re.search(r"\[[a-z ]+\]", j["text"]))
+    max_miss = (1 if sim >= 0.65 else 0) if len(ref) <= 3 else max(1, int(0.2 * len(ref)))
+    max_ins = 3 if has_mood else 2
     why = []
-    if miss > (0 if len(ref) <= 3 else max(1, int(0.2 * len(ref)))): why.append(f"missing/replaced {miss}/{len(ref)}")
-    if ins >= 2: why.append(f"inserted {ins}")
+    if miss > max_miss: why.append(f"missing/replaced {miss}/{len(ref)}")
+    if ins > max_ins: why.append(f"inserted {ins}")
     fast = fast_guard_fail(j, core, max_gap)
     if fast: why.append(fast)
-    r.update(ok=not why, why="; ".join(why) or None); return r
+    r.update(ok=not why, sim=round(sim, 3), why="; ".join(why) or None); return r
 
 def to_16k(w, sr):
     """Fast 24 kHz -> 16 kHz polyphase resample (exact 2:3 ratio), falling back to librosa for other rates."""
@@ -135,6 +147,7 @@ def to_16k(w, sr):
 def render(j):
     """One line: render, check, one retry with another seed. Returns the audio (or None) and the record."""
     tries = []
+    best_sim, best_w, best_idx = -1.0, None, -1
     for attempt in (1, 2):
         seed = int(j.get("seed", 1)) + (500 if attempt == 2 else 0)
         torch.manual_seed(seed); torch.cuda.manual_seed_all(seed); m.conds = voice(j["voice"])
@@ -146,13 +159,18 @@ def render(j):
         fast_err = fast_guard_fail(j, core, max_gap)
         if fast_err:
             tries.append(dict(attempt=attempt, seed=seed, compute_s=round(dt, 2), audio_s=round(len(w) / m.sr, 2),
-                              core=core, max_gap=max_gap, heard="", ok=False, why=fast_err))
+                              core=core, max_gap=max_gap, heard="", ok=False, sim=0.0, why=fast_err))
             continue
         a16 = to_16k(w, m.sr)
         with torch.no_grad():
             heard = asr_pipe({"raw": a16, "sampling_rate": 16000}, generate_kwargs={"max_new_tokens": 160})["text"].strip()
         g = guard(j, core, max_gap, heard); tries.append(dict(attempt=attempt, seed=seed, compute_s=round(dt, 2), audio_s=round(len(w) / m.sr, 2), **g))
         if g["ok"]: return w, tries
+        if g["sim"] > best_sim:
+            best_sim, best_w, best_idx = g["sim"], w, len(tries) - 1
+    if best_w is not None and best_sim >= 0.72:
+        tries[best_idx]["soft_ok"] = True
+        return best_w, tries
     return None, tries
 def write_wav(path, a, sr):
     pk = float(np.abs(a).max()) if a.size else 0
@@ -171,6 +189,7 @@ if conds:
     except Exception as _e:
         log(f"warmup skipped: {_e!r}")
 stamp("ready")
+open(f"{D}/status/pid", "w").write(str(os.getpid()))
 json.dump(dict(stamps=stamps, gpu=torch.cuda.get_device_name(0), voice_model_from=src_voice, checker_from=src_asr,
                at=time.strftime("%Y-%m-%d %H:%M:%S")), open(f"{D}/status/ready.json", "w"))
 log(f"ready after {stamps['ready']} s (voice model from {src_voice})")

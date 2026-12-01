@@ -46,7 +46,8 @@
 import { toInt16, wavBlob, silentWav } from './audio.js';
 import { bakedSpeedFor, speedFactor, prepRatio, predictMs, listenPerToken, expectedCallMs } from './schedule.js';
 import { chooseStart, planCall, sizeRule, freshAhead, takeoverStart, firstWords, callLength, MAX_SENTENCES } from '../flow/plan.js';
-import { assembleCall, plainClip, designedPause, sentenceAt, spliceParts } from '../flow/assemble.js';
+import { assembleCall, plainClip, designedPause, sentenceAt, spliceParts, KEEP } from '../flow/assemble.js';
+import { silentEdges, cosFade, roomTone, makeRandom } from '../flow/signal.js';
 import { direct, plainDelivery, styleKey } from '../director/director.js';
 import { styleShift, styledSpeed, afterEffects } from '../director/styles.js';
 import { isMobileDevice } from '../engine/device.js';
@@ -62,6 +63,11 @@ export const GPU_CAP = 180;
 const GPU_CAP_HIDDEN = 100;
 const GPU_REST_MS = 100; // a short break between calls on the graphics chip
 const GPU_REST_MOBILE_MS = 250; // longer breather on mobile GPUs shared with the UI compositor
+const WASM_REST_MS = 20; // brief cooperative yield between WASM calls so UI/audio stay smooth
+const WASM_REST_MOBILE_MS = 60;
+const MAX_STITCH_SENTENCES = 12; // max consecutive 1-sentence Studio clips stitched into one <audio> blob
+const MAX_STITCH_SECONDS = 60;
+const MIDWORD_OVERSHOOT_MS = 80; // defer background clip takeover to next boundary if already past start
 const VISIBLE_SETTLE_MS = 5000;
 const REFILL_SECONDS = 5; // after running dry mid-reading, gather this much before carrying on
 // Sliding look-ahead buffer & memory cap: avoids burning CPU/GPU and RAM
@@ -160,11 +166,10 @@ export class Reader extends EventTarget {
     this.unlocked = false;
     this.silentUrl = null;
 
-    this.audio = new Audio();
-    this.audio.preload = 'auto';
-    this.audio.addEventListener('ended', () => this.#clipEnded());
-    // Backup for when animation frames stop (background tab, locked screen).
-    this.audio.addEventListener('timeupdate', () => this.#tick());
+    this.audio = this.#createAudio();
+    this.standbyAudio = this.#createAudio();
+    this.standbyUrl = null;
+    this.standbyClip = null;
     // On phones a hidden page is frozen after a while unless sound is playing.
     // When it comes back, carry on preparing (and playing, if it was).
     if (typeof document !== 'undefined') {
@@ -211,6 +216,7 @@ export class Reader extends EventTarget {
   setVoice(voice) {
     if (voice === this.voice) return;
     this.voice = voice;
+    if (this.standbyClip && !this.standbyClip.studio) this.#clearStandby();
     if (!this.studioOnly) this.engine.prefetchVoice?.(voice); // start fetching its data file right away
     this.#emit('generated'); // "prepared" counts only clips in the new voice
     this.#pump();
@@ -260,6 +266,7 @@ export class Reader extends EventTarget {
   setStudioVoice(voice) {
     if (voice === this.studioVoice) return;
     this.studioVoice = voice;
+    if (this.standbyClip?.studio) this.#clearStandby();
     this.#emit('generated');
     this.#pump();
   }
@@ -275,6 +282,7 @@ export class Reader extends EventTarget {
     if (on === this.studioOnly) return;
     this.studioOnly = on;
     this.refilling = false; // (the device's pace no longer decides when playback carries on)
+    this.#clearStandby();
     for (let i = 0; i < this.segments.length; i++) {
       const clip = this.segments[i]?.clip;
       if (clip && (on ? !clip.studio : clip.skipped)) this.segments[i] = null;
@@ -307,9 +315,38 @@ export class Reader extends EventTarget {
     if (active && this.#holdsCurrent() && index === this.current) return false;
     const n = this.sentences.length;
     const endsParagraph = index === n - 1 || this.sentences[index + 1].para !== this.sentences[index].para;
-    const pause = Math.round(designedPause(this.sentences[index], endsParagraph) * RATE);
-    const whole = new Int16Array(pcm.length + pause);
-    whole.set(pcm);
+    const pauseSec = designedPause(this.sentences[index], endsParagraph);
+    let whole;
+    if (!skipped && pcm.length > 0) {
+      let peak = 0;
+      for (let i = 0; i < pcm.length; i++) {
+        const a = Math.abs(pcm[i]);
+        if (a > peak) peak = a;
+      }
+      if (peak > 16) {
+        const f32 = new Float32Array(pcm.length);
+        for (let i = 0; i < pcm.length; i++) f32[i] = pcm[i] / 32768;
+        const { lead, trail } = silentEdges(f32);
+        const a = Math.max(0, Math.round((lead - KEEP) * RATE));
+        const b = Math.max(a, f32.length - Math.max(0, Math.round((trail - KEEP) * RATE)));
+        const trimmed = cosFade(f32.slice(a, b), 0.004, 0.004);
+        const remainingTrail = Math.max(0, trail - (f32.length - b) / RATE);
+        const gapSec = Math.max(0, pauseSec - remainingTrail - KEEP);
+        const tone = roomTone(gapSec, makeRandom(index + 1));
+        const combined = new Float32Array(trimmed.length + tone.length);
+        combined.set(trimmed);
+        combined.set(tone, trimmed.length);
+        whole = toInt16(combined);
+      } else {
+        const pause = Math.round(pauseSec * RATE);
+        whole = new Int16Array(pcm.length + pause);
+        whole.set(pcm);
+      }
+    } else {
+      const pause = Math.round(pauseSec * RATE);
+      whole = new Int16Array(pcm.length + pause);
+      whole.set(pcm);
+    }
     const clip = { pcm: whole, offsets: [0, whole.length], first: index, last: index, voice: this.voice, speed: 1, studio: voice, sigs: [sig] };
     if (skipped) clip.skipped = true;
     this.#store(clip);
@@ -358,6 +395,8 @@ export class Reader extends EventTarget {
 
   // True when a clip no longer matches the current voice, speed or delivery of its sentences.
   #outdated(clip) {
+    if (!clip) return false;
+    if (clip.sources) return clip.sources.some((c) => this.#outdated(c));
     if (clip.studio) return clip.studio !== this.studioVoice || clip.sigs[0] !== this.#sig(clip.first);
     if (clip.voice !== this.voice || clip.speed !== this.speed) return true;
     return clip.sigs ? clip.sigs.some((s, k) => s !== this.#sig(clip.first + k)) : false;
@@ -395,6 +434,7 @@ export class Reader extends EventTarget {
   stop() {
     this.audio.pause();
     this.loaded = null;
+    this.#clearStandby();
     this.current = 0;
     this.refilling = false;
     this.#setState('idle');
@@ -410,6 +450,27 @@ export class Reader extends EventTarget {
     if (this.current > 0) this.jumpTo(this.current - 1);
   }
 
+  /** Skips forward or backward by roughly `deltaSec` seconds of speech, clamping to document bounds. */
+  skipSeconds(deltaSec) {
+    const n = this.sentences.length;
+    if (!n || !Number.isFinite(deltaSec) || deltaSec === 0) return;
+    let target = this.current;
+    let acc = 0;
+    const goal = Math.abs(deltaSec);
+    if (deltaSec > 0) {
+      while (target < n - 1 && acc < goal) {
+        acc += this.#seconds(target) ?? this.#guessSeconds(target);
+        target++;
+      }
+    } else {
+      while (target > 0 && acc < goal) {
+        target--;
+        acc += this.#seconds(target) ?? this.#guessSeconds(target);
+      }
+    }
+    this.jumpTo(target);
+  }
+
   /** Moves to a sentence. Keeps playing if playing; `play: true` always plays. */
   jumpTo(index, { play = false } = {}) {
     if (!this.sentences.length) return;
@@ -420,10 +481,10 @@ export class Reader extends EventTarget {
     if (play || this.state === 'playing' || this.state === 'waiting') {
       this.starting = true;
       this.#startAt(this.current);
-    }
-    else {
+    } else {
       this.audio.pause();
       this.loaded = null;
+      this.#clearStandby();
       this.#emit('time');
       this.#pump();
     }
@@ -615,6 +676,114 @@ export class Reader extends EventTarget {
     return ((end - start) / RATE) * speedFactor(seg.clip.speed) / this.tempo;
   }
 
+  #createAudio() {
+    const el = new Audio();
+    el.preload = 'auto';
+    el.addEventListener('ended', () => {
+      if (el === this.audio) this.#clipEnded();
+    });
+    // Backup for when animation frames stop (background tab, locked screen).
+    el.addEventListener('timeupdate', () => {
+      if (el === this.audio) this.#tick();
+    });
+    return el;
+  }
+
+  #clearStandby() {
+    this.standbyAudio.pause();
+    if (this.standbyUrl && this.standbyUrl !== this.silentUrl) URL.revokeObjectURL(this.standbyUrl);
+    this.standbyUrl = null;
+    this.standbyClip = null;
+  }
+
+  // Builds a playable clip wrapper starting at `index`. Consecutive 1-sentence
+  // Studio clips in the same studio voice are stitched zero-copy via wavBlob()
+  // so Studio playback avoids reloading <audio> on every sentence.
+  #buildPlaybackClip(index) {
+    const seg = this.segments[index];
+    if (!seg) return null;
+    const base = seg.clip;
+    if (!base.studio) {
+      return {
+        clip: base,
+        sources: Array.from({ length: base.last - base.first + 1 }, () => base),
+        parts: [base.pcm],
+        offsets: base.offsets,
+        first: base.first,
+        last: base.last,
+        voice: base.voice,
+        speed: base.speed,
+        studio: null,
+      };
+    }
+    const parts = [];
+    const offsets = [0];
+    const sources = [];
+    let totalSamples = 0;
+    let j = index;
+    const maxSamples = MAX_STITCH_SECONDS * RATE;
+    while (j < this.sentences.length && j - index < MAX_STITCH_SENTENCES) {
+      const c = this.segments[j]?.clip;
+      if (!c || c.studio !== base.studio || c.speed !== base.speed || !this.isFresh(j)) break;
+      if (j > index && totalSamples + c.pcm.length > maxSamples) break;
+      parts.push(c.pcm);
+      sources.push(c);
+      totalSamples += c.pcm.length;
+      offsets.push(totalSamples);
+      j++;
+    }
+    if (!parts.length) {
+      return {
+        clip: base,
+        sources: [base],
+        parts: [base.pcm],
+        offsets: base.offsets,
+        first: base.first,
+        last: base.last,
+        voice: base.voice,
+        speed: base.speed,
+        studio: base.studio,
+      };
+    }
+    return {
+      clip: base,
+      sources,
+      parts,
+      offsets,
+      first: index,
+      last: j - 1,
+      voice: base.voice,
+      speed: base.speed,
+      studio: base.studio,
+    };
+  }
+
+  #preloadNext() {
+    if (this.state !== 'playing' || !this.loaded) return;
+    const next = this.loaded.last + 1;
+    if (next >= this.sentences.length || !this.segments[next]) return;
+    const plan = this.#buildPlaybackClip(next);
+    if (!plan) return;
+    if (
+      this.standbyClip &&
+      this.standbyClip.first === plan.first &&
+      this.standbyClip.last === plan.last &&
+      this.standbyClip.sources.length === plan.sources.length &&
+      this.standbyClip.sources.every((s, k) => s === plan.sources[k])
+    ) {
+      return;
+    }
+    this.#clearStandby();
+    this.standbyUrl = URL.createObjectURL(wavBlob(plan.parts, RATE));
+    this.standbyAudio.src = this.standbyUrl;
+    this.standbyAudio.preservesPitch = this.standbyAudio.webkitPreservesPitch = this.standbyAudio.mozPreservesPitch = true;
+    const rate = this.tempo / speedFactor(plan.speed);
+    this.standbyAudio.defaultPlaybackRate = rate;
+    this.standbyAudio.playbackRate = rate;
+    this.standbyAudio.load?.();
+    this.standbyClip = plan;
+  }
+
   #startAt(index) {
     this.current = index;
     const seg = this.segments[index];
@@ -622,24 +791,54 @@ export class Reader extends EventTarget {
       // Silence the previous sentence, but let the "unlock" sound finish.
       if (this.audio.src !== this.silentUrl) this.audio.pause();
       this.loaded = null;
+      this.#clearStandby();
       this.#setState('waiting');
       this.#pump();
       return;
     }
-    const a = this.audio;
-    if (this.loaded !== seg.clip) {
-      if (this.url) URL.revokeObjectURL(this.url);
-      this.url = URL.createObjectURL(wavBlob([seg.clip.pcm], RATE));
-      a.src = this.url;
-      a.preservesPitch = a.webkitPreservesPitch = a.mozPreservesPitch = true;
-      this.loaded = seg.clip;
+    const standbyValid =
+      this.standbyClip &&
+      index >= this.standbyClip.first &&
+      index <= this.standbyClip.last &&
+      this.standbyClip.sources.every((s, k) => this.segments[this.standbyClip.first + k]?.clip === s);
+
+    const loadedValid =
+      this.loaded &&
+      index >= this.loaded.first &&
+      index <= this.loaded.last &&
+      this.loaded.sources.every((s, k) => this.segments[this.loaded.first + k]?.clip === s);
+
+    if (standbyValid) {
+      const oldAudio = this.audio;
+      const oldUrl = this.url;
+      if (oldAudio.src !== this.silentUrl) oldAudio.pause();
+      this.audio = this.standbyAudio;
+      this.standbyAudio = oldAudio;
+      this.url = this.standbyUrl;
+      this.loaded = this.standbyClip;
+      this.standbyUrl = null;
+      this.standbyClip = null;
+      if (oldUrl && oldUrl !== this.silentUrl) URL.revokeObjectURL(oldUrl);
+      const spanStart = this.#span(this.loaded, index).start;
+      if (spanStart > 0) this.audio.currentTime = spanStart / RATE;
+    } else {
+      const a = this.audio;
+      if (!loadedValid) {
+        const plan = this.#buildPlaybackClip(index);
+        if (this.url && this.url !== this.silentUrl) URL.revokeObjectURL(this.url);
+        this.url = URL.createObjectURL(wavBlob(plan.parts, RATE));
+        a.src = this.url;
+        a.preservesPitch = a.webkitPreservesPitch = a.mozPreservesPitch = true;
+        this.loaded = plan;
+      }
+      a.currentTime = this.#span(this.loaded, index).start / RATE;
     }
-    a.currentTime = this.#span(seg.clip, index).start / RATE;
     this.#applyRate();
     this.#setState('playing');
-    a.play().catch((e) => this.#playFailed(e));
+    this.audio.play().catch((e) => this.#playFailed(e));
     this.starting = false;
     this.#emit('time');
+    this.#preloadNext();
     this.#pump();
   }
 
@@ -653,9 +852,17 @@ export class Reader extends EventTarget {
     if (index !== this.current && this.state === 'playing') {
       this.current = index;
       this.#emit('sentence');
-      if (this.segments[index] && this.segments[index].clip !== clip) {
-        this.#startAt(index);
-        return;
+      const seg = this.segments[index];
+      const loadedSrc = clip.sources ? clip.sources[index - clip.first] : clip.clip ?? clip;
+      if (seg && seg.clip !== loadedSrc) {
+        const spanStart = this.#span(clip, index).start;
+        const overshootMs = ((this.audio.currentTime * RATE - spanStart) / RATE) * 1000;
+        if (overshootMs <= MIDWORD_OVERSHOOT_MS) {
+          this.#startAt(index);
+          return;
+        }
+        // Background timeupdate fired mid-word: let this sentence finish and switch cleanly next.
+        this.#preloadNext();
       }
       this.#pump();
       this.#lastTimeEmitAt = now;
@@ -694,6 +901,11 @@ export class Reader extends EventTarget {
     const rate = this.tempo / speedFactor(this.loaded ? this.loaded.speed : 1);
     this.audio.defaultPlaybackRate = rate; // survives changing the clip
     this.audio.playbackRate = rate;
+    if (this.standbyClip) {
+      const standbyRate = this.tempo / speedFactor(this.standbyClip.speed);
+      this.standbyAudio.defaultPlaybackRate = standbyRate;
+      this.standbyAudio.playbackRate = standbyRate;
+    }
   }
 
   #playFailed(error) {
@@ -731,6 +943,8 @@ export class Reader extends EventTarget {
     this.silentUrl = URL.createObjectURL(silentWav());
     this.audio.src = this.silentUrl;
     this.audio.play().catch(() => {});
+    this.standbyAudio.src = this.silentUrl;
+    this.standbyAudio.play().catch(() => {});
   }
 
   // ---- preparation ---------------------------------------------------------
@@ -799,8 +1013,20 @@ export class Reader extends EventTarget {
     this.inFlight = null;
     this.busy = false;
     // On the graphics chip, leave it free for a moment between calls (longer on phones).
-    if (again && this.engine.device === 'webgpu') setTimeout(() => this.#pump(), isMobileDevice() ? GPU_REST_MOBILE_MS : GPU_REST_MS);
-    else if (again) this.#pump();
+    // On WASM in browsers, yield briefly once playback isn't blocked on the current sentence.
+    if (again && this.engine.device === 'webgpu') {
+      setTimeout(() => this.#pump(), isMobileDevice() ? GPU_REST_MOBILE_MS : GPU_REST_MS);
+    } else if (
+      again &&
+      this.engine.device === 'wasm' &&
+      typeof window !== 'undefined' &&
+      this.state !== 'waiting' &&
+      Boolean(this.segments[this.current])
+    ) {
+      setTimeout(() => this.#pump(), isMobileDevice() ? WASM_REST_MOBILE_MS : WASM_REST_MS);
+    } else if (again) {
+      this.#pump();
+    }
   }
 
   // Plans and makes one call. Returns true when there may be more to do.
@@ -876,7 +1102,10 @@ export class Reader extends EventTarget {
         }
       }
       this.buffered = false;
-      fresh = sentences.map((_, i) => (upgrade ? this.isFinal(i) : this.isFresh(i)));
+      const winStart = Math.max(0, Math.min(this.current, start) - 2);
+      const winEnd = Math.min(n - 1, Math.max(this.current, start) + MAX_SENTENCES + 24);
+      fresh = new Array(n);
+      for (let i = winStart; i <= winEnd; i++) fresh[i] = upgrade ? this.isFinal(i) : this.isFresh(i);
     }
 
     const { deliveries } = this.#directed();
@@ -898,7 +1127,15 @@ export class Reader extends EventTarget {
     const phonemes = this.phonemes.get(this.#phonemeKey());
     const measured = this.stats.length > 0;
     const predict = (tokens) => predictMs(this.stats, tokens) ?? 0;
-    const seconds = sentences.map((_, i) => this.#seconds(i));
+    let seconds;
+    if (this.prepareAll || (this.bufferAhead === Infinity && this.idleAhead === Infinity)) {
+      seconds = sentences.map((_, i) => this.#seconds(i));
+    } else {
+      const winStart = Math.max(0, Math.min(this.current, start) - 2);
+      const winEnd = Math.min(n - 1, Math.max(this.current, start) + MAX_SENTENCES + 24);
+      seconds = new Array(n);
+      for (let i = winStart; i <= winEnd; i++) seconds[i] = this.#seconds(i);
+    }
 
     // After a voice, speed or setting change, while the old audio plays on: take over
     // at the first sentence the new audio can be ready for in time.
@@ -1076,6 +1313,9 @@ export class Reader extends EventTarget {
   #store(clip) {
     if (this.studioOnly && !clip.studio) return; // a device call that ended after "Studio only" went on
     const current = !this.#outdated(clip);
+    if (this.standbyClip && clip.first <= this.standbyClip.last && clip.last >= this.standbyClip.first) {
+      this.#clearStandby();
+    }
     for (let i = clip.first; i <= clip.last; i++) {
       // A sentence the studio voice already made stays, whatever the device's own voice makes later.
       if (!clip.studio && this.segments[i]?.clip.studio && this.isFresh(i)) continue;
@@ -1090,6 +1330,8 @@ export class Reader extends EventTarget {
         this.refilling = false;
         this.#startAt(this.current);
       }
+    } else if (this.state === 'playing') {
+      this.#preloadNext();
     }
   }
 
@@ -1137,7 +1379,7 @@ export class Reader extends EventTarget {
     }
     const candidates = [];
     for (const clip of seen) {
-      if (clip === this.loaded) continue;
+      if (clip === this.loaded || this.loaded?.sources?.includes(clip)) continue;
       if (clip.last >= protectStart && clip.first <= protectEnd) continue;
       const dist = clip.last < this.current ? this.current - clip.last : clip.first - this.current;
       candidates.push({ clip, dist });
@@ -1147,6 +1389,7 @@ export class Reader extends EventTarget {
     let evicted = false;
     for (const { clip } of candidates) {
       if (totalBytes <= this.maxBufferBytes) break;
+      if (this.standbyClip?.sources?.includes(clip)) this.#clearStandby();
       for (let i = clip.first; i <= clip.last; i++) {
         if (this.segments[i]?.clip === clip) this.segments[i] = null;
       }

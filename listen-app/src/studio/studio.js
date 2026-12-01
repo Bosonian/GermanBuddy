@@ -38,14 +38,15 @@
 //
 // Events: 'change' whenever studio.state or studio.note changed.
 //   state: 'off' | 'unset' | 'idle' | 'starting' | 'ready' | 'error'
-import { studioLine, studioLines, studioVoiceFor, lineId } from './moods.js';
+import { studioLines, studioVoiceFor, lineId } from './moods.js';
 import { createStudioCache } from './cache.js';
 
 const GAP = 0.12; // seconds of quiet between the parts of a sentence asked for in parts (a clause break)
 const POLL_MS = 3000;
 const LINE_TIMEOUT_MS = 90_000;
 const AHEAD = 40; // sentences ahead of the listener to ask for while listening, at most
-const IDLE_AHEAD = 5; // sentences ahead to warm while idle/paused (saves Colab units on long books)
+const IDLE_AHEAD = 12; // sentences ahead to warm while idle/paused (builds ~45-60s cushion before Play)
+const MAX_BATCH = 4; // max lines requested in one POST /lines round-trip
 const KEEP = 600; // sentences kept in memory for this visit
 const TRIES = 2; // a line that got no answer is asked for once more, then left to the device's voice (not in "Studio only")
 const RETRY_MS = 8000; // after trouble on the way (no network, helper busy): wait, then carry on
@@ -85,6 +86,13 @@ export function joined(pieces, rate = 24000) {
   return out;
 }
 
+function base64ToArrayBuffer(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
+
 /** "https://host/#key" (one thing to paste) or a bare address -> { url, key }. */
 export function parseLink(link) {
   const m = String(link ?? '').trim().match(/^(https:\/\/[^\s#]+?)\/?(?:#(\S+))?$/);
@@ -106,11 +114,13 @@ export class Studio extends EventTarget {
     this.key = '';
     this.state = 'off';
     this.note = '';
+    this.supportsBatch = false; // true when helper /status reports batch: true (POST /lines)
     this.made = new Map(); // line id -> samples (this visit)
     this.failed = new Set(); // line ids that were refused: not asked again
     this.tries = new Map(); // line id -> times it got no answer
     this.retryTimer = null;
     this.resting = false; // "Studio only": no answer a moment ago; only the retry (or Play) asks again
+    this.busy503 = 0; // consecutive 503s from /line or /lines (first checks status immediately; subsequent back off)
     this.busy = false;
     this.timer = null;
     this.wanted = false; // the listener pressed Play since the page opened
@@ -141,15 +151,21 @@ export class Studio extends EventTarget {
 
   /** `warm`: the page just opened, or the studio was just switched on or given a link (see the top). */
   configure({ on, url, key, warm = false }) {
-    if ((url ?? '') !== this.url || (key ?? '') !== this.key) this.refused = false; // a refusal was about the old link
+    if ((url ?? '') !== this.url || (key ?? '') !== this.key) {
+      this.refused = false; // a refusal was about the old link
+      this.supportsBatch = false;
+    }
     this.on = Boolean(on);
     this.url = url ?? '';
     this.key = key ?? '';
     clearTimeout(this.timer);
     clearTimeout(this.retryTimer);
     this.resting = false;
-    if (!this.on) this.#set('off');
-    else if (!this.url || !this.key) this.#set('unset');
+    this.busy503 = 0;
+    if (!this.on) {
+      this.supportsBatch = false;
+      this.#set('off');
+    } else if (!this.url || !this.key) this.#set('unset');
     else {
       this.#set('idle');
       // Warm it up now, so the wait passes while a text is pasted. Otherwise, after a Play or a
@@ -158,6 +174,19 @@ export class Studio extends EventTarget {
       else if (this.wanted || this.warmUps) this.#poll(this.#listening());
     }
     this.#voice();
+  }
+
+  /** Explicit user retry (e.g. tapping the studio status pill). */
+  retry() {
+    if (!this.on || !this.url || !this.key) return;
+    clearTimeout(this.retryTimer);
+    this.refused = false;
+    this.resting = false;
+    this.busy503 = 0;
+    this.misses = 0;
+    this.wanted = true;
+    if (this.state === 'ready') this.#work();
+    else if (this.state !== 'starting') this.#poll(true);
   }
 
   /** "Studio only" on or off (the page sets it only while the studio is on and has a link). */
@@ -177,8 +206,9 @@ export class Studio extends EventTarget {
   /** Listening began: start the studio if it is not running. */
   listen() {
     this.wanted = true;
-    // "Studio only": a line that got no answer while nobody listened is asked for again now.
-    if (this.only) this.resting = false;
+    // "Studio only" or 503 backoff: pressing Play resets rest so lines are asked for again.
+    this.busy503 = 0;
+    this.resting = false;
     if (this.state === 'idle' || this.state === 'error') this.#poll(true);
     else if (this.state === 'ready') this.#work();
   }
@@ -284,8 +314,10 @@ export class Studio extends EventTarget {
       }
       const status = await response.json();
       if (run !== this.pollRun) return; // a newer round of questions took over meanwhile
+      this.supportsBatch = Boolean(status.batch);
       this.refused = status.state === 'idle' && Boolean(status.error); // a start that failed: no warm-up retries it
       if (status.state === 'ready') {
+        this.tries.clear();
         this.#set('ready');
         this.#voice();
         this.#work();
@@ -320,37 +352,112 @@ export class Studio extends EventTarget {
   // of a long sentence). In "Studio only" it can also be { index, voice, sig,
   // skipped } without lines: a sentence with nothing to say (skipped false), or
   // one the studio could not make (true); either is passed over with its pause.
+  #jobFor(i, voice, deliveries) {
+    if (this.reader.segments[i]?.clip.studio === voice && this.reader.isFresh(i)) return null;
+    const parts = deliveries[i].parts;
+    const spoken = parts.map((p) => p.text).join(' ');
+    if (this.only) {
+      // No device voice to fall back on: German and Spanish go too, long sentences in parts.
+      const job = { index: i, voice, sig: this.reader.signature(i) };
+      const lines = studioLines(spoken);
+      if (!lines) return { ...job, skipped: false };
+      const ids = lines.map((line) => lineId(voice, line.text));
+      if (ids.some((id) => this.failed.has(id))) return { ...job, skipped: true };
+      return { ...job, lines, ids };
+    }
+    if (parts.some((p) => p.lang !== 'en')) return null; // German and Spanish stay with the device's voice
+    const lines = studioLines(spoken);
+    if (!lines) return null;
+    const ids = lines.map((line) => lineId(voice, line.text));
+    if (ids.some((id) => this.failed.has(id))) return null;
+    return { index: i, voice, sig: this.reader.signature(i), lines, ids };
+  }
+
+  #windowRange() {
+    const { reader } = this;
+    const active = (reader.state === 'playing' || reader.state === 'paused') && (!this.only || reader.hearsCurrent);
+    const from = reader.current + (active ? 1 : 0);
+    const limit = this.#listening() ? this.ahead : this.idleAhead;
+    return { from, end: Math.min(reader.sentences.length, from + limit) };
+  }
+
   #next() {
     const { reader } = this;
     const voice = reader.studioVoice;
     if (!voice || !reader.sentences.length) return null;
     const deliveries = reader.deliveries();
-    // The sentence being heard is never swapped (reader.adopt). In "Studio only" that holds
-    // only while it really is in the player: while the reader waits for it, it is needed most.
-    const active = (reader.state === 'playing' || reader.state === 'paused') && (!this.only || reader.hearsCurrent);
-    const from = reader.current + (active ? 1 : 0);
-    const limit = this.#listening() ? this.ahead : this.idleAhead;
-    for (let i = from; i < Math.min(reader.sentences.length, from + limit); i++) {
-      if (reader.segments[i]?.clip.studio === voice && reader.isFresh(i)) continue;
-      const parts = deliveries[i].parts;
-      const spoken = parts.map((p) => p.text).join(' ');
-      if (this.only) {
-        // No device voice to fall back on: German and Spanish go too, long sentences in parts.
-        const job = { index: i, voice, sig: reader.signature(i) };
-        const lines = studioLines(spoken);
-        if (!lines) return { ...job, skipped: false };
-        const ids = lines.map((line) => lineId(voice, line.text));
-        if (ids.some((id) => this.failed.has(id))) return { ...job, skipped: true };
-        return { ...job, lines, ids };
-      }
-      if (parts.some((p) => p.lang !== 'en')) continue; // German and Spanish stay with the device's voice
-      const line = studioLine(spoken);
-      if (!line) continue;
-      const id = lineId(voice, line.text);
-      if (this.failed.has(id)) continue;
-      return { index: i, voice, sig: reader.signature(i), lines: [line], ids: [id] };
+    const { from, end } = this.#windowRange();
+    for (let i = from; i < end; i++) {
+      const job = this.#jobFor(i, voice, deliveries);
+      if (job) return job;
     }
     return null;
+  }
+
+  #nextBatch(maxLines = MAX_BATCH) {
+    const { reader } = this;
+    const voice = reader.studioVoice;
+    if (!voice || !reader.sentences.length) return [];
+    const deliveries = reader.deliveries();
+    const { from, end } = this.#windowRange();
+    const jobs = [];
+    let lineCount = 0;
+    for (let i = from; i < end; i++) {
+      const job = this.#jobFor(i, voice, deliveries);
+      if (!job) continue;
+      if (!job.lines) break; // let the single-job path handle skipped lines immediately
+      if (jobs.length > 0 && lineCount + job.lines.length > maxLines) break;
+      jobs.push(job);
+      lineCount += job.lines.length;
+      if (lineCount >= maxLines) break;
+    }
+    return jobs;
+  }
+
+  #rememberLine(id, pcm) {
+    this.made.set(id, pcm);
+    if (this.made.size > KEEP) this.made.delete(this.made.keys().next().value);
+  }
+
+  async #getCachedLine(id) {
+    let pcm = this.made.get(id);
+    if (!pcm && this.cache) {
+      pcm = await this.cache.get(id).catch(() => null);
+      if (pcm) this.#rememberLine(id, pcm);
+    }
+    return pcm;
+  }
+
+  async #handleHttpFailure(response, idForNoAnswer = null) {
+    const daily = response.status === 429 && (await response.json().catch(() => ({}))).error === 'daily limit reached';
+    const limit = daily && this.only;
+    this.busy = false;
+    if (idForNoAnswer && response.status !== 503) this.#noAnswer(idForNoAnswer);
+    if (response.status === 401 || daily) this.refused = true; // no warm-up after this
+    if (response.status === 401) this.#set('error', 'The studio key was not accepted.');
+    else if (response.status === 503 && this.only) {
+      this.#set('idle');
+      this.resting = true;
+      this.#later(() => {
+        this.resting = false;
+        this.#poll(true);
+      }, RETRY_MS);
+    } else if (response.status === 503) {
+      this.#set('idle');
+      if (++this.busy503 === 1) {
+        this.#poll(this.#listening());
+      } else {
+        this.resting = true;
+        this.#later(() => {
+          this.resting = false;
+          this.#poll(this.#listening());
+        }, RETRY_MS);
+      }
+    } else {
+      if (limit) this.#trouble('The studio has reached its limit for today.');
+      else this.#trouble(response.status === 429 ? 'The studio is busy.' : 'The studio did not answer.');
+      this.#retry(response.status === 429 ? 30_000 : RETRY_MS);
+    }
   }
 
   #noAnswer(id) {
@@ -358,6 +465,95 @@ export class Studio extends EventTarget {
     const n = (this.tries.get(id) ?? 0) + 1;
     this.tries.set(id, n);
     if (n >= TRIES) this.failed.add(id);
+  }
+
+  async #workBatch(jobs, epoch) {
+    const { reader } = this;
+    this.busy = true;
+    const uncached = [];
+    for (const job of jobs) {
+      job._pieces = new Array(job.lines.length).fill(null);
+      for (let k = 0; k < job.lines.length; k++) {
+        const id = job.ids[k];
+        const pcm = await this.#getCachedLine(id);
+        if (pcm) job._pieces[k] = pcm;
+        else uncached.push({ job, k, id, line: job.lines[k] });
+      }
+    }
+    if (uncached.length === 0) {
+      for (const job of jobs) reader.adopt(job.index, joined(job._pieces), { epoch, voice: job.voice, sig: job.sig });
+      this.busy = false;
+      this.dispatchEvent(new Event('change'));
+      this.#work();
+      return;
+    }
+    if (uncached.length === 1) {
+      // Adopt any already-cached jobs first, then fall back to single POST /line for the 1 missing line.
+      for (const job of jobs) {
+        if (job._pieces.every(Boolean)) reader.adopt(job.index, joined(job._pieces), { epoch, voice: job.voice, sig: job.sig });
+      }
+      this.busy = false;
+      await this.#workSingle(this.#next(), epoch);
+      return;
+    }
+    let id = uncached[0].id;
+    try {
+      const response = await this.#call('/lines', {
+        method: 'POST',
+        timeout: LINE_TIMEOUT_MS,
+        body: {
+          lines: uncached.map((u) => ({
+            id: u.id,
+            voice: u.job.voice,
+            text: u.line.text,
+            expect: u.line.expect,
+            kind: 'speech',
+            seed: 1,
+          })),
+        },
+      });
+      if (response.status !== 200) {
+        await this.#handleHttpFailure(response, response.status === 503 ? null : id);
+        return;
+      }
+      const data = await response.json();
+      const results = Array.isArray(data?.results) ? data.results : [];
+      for (let idx = 0; idx < uncached.length; idx++) {
+        const u = uncached[idx];
+        const res = results[idx] || {};
+        id = u.id;
+        if (res.status === 200 && res.wav_b64) {
+          const pcm = wavSamples(base64ToArrayBuffer(res.wav_b64));
+          if (pcm) {
+            this.#rememberLine(u.id, pcm);
+            this.cache?.set(u.id, pcm).catch(() => {});
+            u.job._pieces[u.k] = pcm;
+          } else {
+            this.failed.add(u.id);
+          }
+        } else if (res.status === 422) {
+          this.failed.add(u.id);
+        } else if (res.status !== 503) {
+          this.#noAnswer(u.id);
+        }
+      }
+      for (const job of jobs) {
+        if (job._pieces.every(Boolean)) {
+          reader.adopt(job.index, joined(job._pieces), { epoch, voice: job.voice, sig: job.sig });
+        }
+      }
+      this.busy503 = 0;
+      this.#trouble('');
+    } catch {
+      this.busy = false;
+      this.#noAnswer(id);
+      this.#trouble('The studio cannot be reached.');
+      this.#retry(RETRY_MS);
+      return;
+    }
+    this.busy = false;
+    this.dispatchEvent(new Event('change'));
+    this.#work();
   }
 
   async #work() {
@@ -373,6 +569,18 @@ export class Studio extends EventTarget {
       if (taken) this.#work(); // (if refused, it is looked at again at the next change, never in a loop)
       return;
     }
+    if (this.supportsBatch && reader.state !== 'waiting') {
+      const jobs = this.#nextBatch(MAX_BATCH);
+      if (jobs.length > 1 || (jobs.length === 1 && jobs[0].lines.length > 1)) {
+        return this.#workBatch(jobs, epoch);
+      }
+    }
+    return this.#workSingle(job, epoch);
+  }
+
+  async #workSingle(job, epoch) {
+    if (!job || !job.lines) return;
+    const { reader } = this;
     this.busy = true;
     let id = job.ids[0]; // the line being asked for
     try {
@@ -380,51 +588,16 @@ export class Studio extends EventTarget {
       for (let k = 0; k < job.lines.length; k++) {
         id = job.ids[k];
         const line = job.lines[k];
-        let pcm = this.made.get(id);
-        if (!pcm && this.cache) {
-          pcm = await this.cache.get(id).catch(() => null);
-          if (pcm) {
-            this.made.set(id, pcm);
-            if (this.made.size > KEEP) this.made.delete(this.made.keys().next().value);
-          }
-        }
+        let pcm = await this.#getCachedLine(id);
         if (!pcm) {
           const response = await this.#call('/line', { method: 'POST', timeout: LINE_TIMEOUT_MS, body: { id, voice: job.voice, text: line.text, expect: line.expect, kind: 'speech', seed: 1 } });
           if (response.status === 200) pcm = wavSamples(await response.arrayBuffer());
           else if (response.status !== 422) {
-            // Not an answer about this line (the studio stopped, the helper is busy, the key
-            // changed): the line is asked for again later, a second time at most.
-            const daily = response.status === 429 && (await response.json().catch(() => ({}))).error === 'daily limit reached';
-            const limit = daily && this.only;
-            this.busy = false;
-            this.#noAnswer(id);
-            if (response.status === 401 || daily) this.refused = true; // no warm-up after this
-            if (response.status === 401) this.#set('error', 'The studio key was not accepted.');
-            else if (response.status === 503 && this.only) {
-              // As below, but a little later, and only while someone listens (Play carries on):
-              // the line is never given up here, so a studio that keeps saying "not ready" is
-              // not asked again and again without a pause.
-              this.#set('idle');
-              this.resting = true;
-              this.#later(() => {
-                this.resting = false;
-                this.#poll(true);
-              }, RETRY_MS);
-            } else if (response.status === 503) {
-              // The studio did not answer, or it has stopped. While someone listens: start it
-              // again. Otherwise only ask how it stands, and carry on if it is still running.
-              this.#set('idle');
-              this.#poll(this.#listening());
-            } else {
-              if (limit) this.#trouble('The studio has reached its limit for today.');
-              else this.#trouble(response.status === 429 ? 'The studio is busy.' : 'The studio did not answer.');
-              this.#retry(response.status === 429 ? 30_000 : RETRY_MS);
-            }
+            await this.#handleHttpFailure(response, id);
             return;
           }
           if (pcm) {
-            this.made.set(id, pcm);
-            if (this.made.size > KEEP) this.made.delete(this.made.keys().next().value);
+            this.#rememberLine(id, pcm);
             this.cache?.set(id, pcm).catch(() => {});
           }
         }
@@ -436,6 +609,7 @@ export class Studio extends EventTarget {
       }
       // Too late for this sentence (it is being heard)? Then it stays in memory for a second listen.
       if (pieces.length === job.lines.length) reader.adopt(job.index, joined(pieces), { epoch, voice: job.voice, sig: job.sig });
+      this.busy503 = 0;
       this.#trouble(''); // an answer came through: whatever was wrong has passed
     } catch {
       // Lost on the way (no network, or no answer in time): wait a little instead of

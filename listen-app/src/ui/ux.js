@@ -58,11 +58,17 @@ const displayHeading = (s) => {
 const CHAPTER_PATTERN = /^(?:chapter|part|book|section|prologue|epilogue|preface|foreword|introduction|conclusion|afterword|appendix|kapitel|teil)\b/i;
 const NUMBERED_HEADING = /^(?:[IVXLCDM]{1,6}|\d{1,3})[.:)]\s+\p{Lu}/u;
 
+function nonWsLength(s) {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 32) n++;
+  return n;
+}
+
 /**
  * Finds chapter/section start indices in `sentences`.
  * Uses structured `knownHeadings` (strings, or `{ title, ratio }` from EPUB
  * extraction) when available, falling back to conservative chapter-heading
- * detection for plain text. Returns [{ title, index }].
+ * detection for plain text. Returns [{ title, index }] in strictly increasing order.
  */
 export function detectChapters(sentences, knownHeadings = []) {
   if (!sentences?.length) return [];
@@ -70,14 +76,13 @@ export function detectChapters(sentences, knownHeadings = []) {
 
   if (knownHeadings?.length) {
     // Precompute full text of each paragraph's opening (handles multi-sentence
-    // headings like "Chapter II." + "PENDULUMS" split across two sentences).
-    const paraStarts = [];
+    // headings like "Chapter II." + "PENDULUMS" split across two sentences),
+    // plus cumulative non-whitespace lengths (same unit as EPUB chapter ratios).
     const paraNorm = new Map();
-    const suffix = buildCharSuffix(sentences);
-    const totalChars = suffix[0] || 1;
+    const nonWsPrefix = new Int32Array(sentences.length + 1);
     for (let i = 0; i < sentences.length; i++) {
+      nonWsPrefix[i + 1] = nonWsPrefix[i] + nonWsLength(sentences[i]?.text || '');
       if (i > 0 && sentences[i].para === sentences[i - 1].para) continue;
-      paraStarts.push(i);
       let combined = sentences[i].text;
       let j = i + 1;
       while (j < sentences.length && sentences[j].para === sentences[i].para && combined.length < 140) {
@@ -86,14 +91,15 @@ export function detectChapters(sentences, knownHeadings = []) {
       }
       paraNorm.set(i, normHeading(combined));
     }
+    const totalNonWs = nonWsPrefix[sentences.length] || 1;
 
     const indexAtRatio = (ratio) => {
-      const targetChar = Math.max(0, Math.min(1, ratio)) * totalChars;
+      const targetChar = Math.max(0, Math.min(1, ratio)) * totalNonWs;
       let lo = 0;
       let hi = sentences.length - 1;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
-        if (totalChars - suffix[mid] < targetChar) lo = mid + 1;
+        if (nonWsPrefix[mid] < targetChar) lo = mid + 1;
         else hi = mid;
       }
       return lo;
@@ -110,12 +116,13 @@ export function detectChapters(sentences, knownHeadings = []) {
 
     let cursor = 0;
     for (const entry of knownHeadings) {
+      if (cursor >= sentences.length) break;
       const raw = typeof entry === 'string' ? entry : entry?.title;
       const ratio = typeof entry === 'object' && typeof entry?.ratio === 'number' ? entry.ratio : null;
       const target = normHeading(raw);
       if (!target) continue;
       let matched = -1;
-      if (ratio !== null && ratio > 0) {
+      if (ratio !== null) {
         const approx = indexAtRatio(ratio);
         const window = Math.max(30, Math.round(sentences.length * 0.015));
         const lo = Math.max(cursor, approx - window);
@@ -131,17 +138,10 @@ export function detectChapters(sentences, knownHeadings = []) {
           }
         }
         if (matched < 0) {
-          for (let i = hi + 1; i < sentences.length; i++) {
-            if (matchesAt(i, target)) {
-              matched = i;
-              break;
-            }
-          }
-        }
-        if (matched < 0 && approx >= cursor) {
-          // Heading text wasn't repeated literally in the chapter body: snap to the
-          // paragraph start nearest the chapter's known offset in the EPUB.
-          let p = approx;
+          // Heading text wasn't repeated literally near its known EPUB position:
+          // snap directly to the paragraph start nearest `approx` (never before
+          // `cursor`, and without scanning unboundedly through the rest of the book).
+          let p = Math.max(cursor, approx);
           while (p > cursor && sentences[p].para === sentences[p - 1].para) p--;
           matched = p;
         }
@@ -153,8 +153,8 @@ export function detectChapters(sentences, knownHeadings = []) {
           }
         }
       }
-      if (matched >= 0) {
-        if (!chapters.length || chapters.at(-1).index !== matched) {
+      if (matched >= cursor) {
+        if (!chapters.length || chapters.at(-1).index < matched) {
           chapters.push({ title: displayHeading(raw), index: matched });
         }
         cursor = matched + 1;
@@ -190,6 +190,8 @@ export function currentChapterIndex(chapters, current) {
   return found;
 }
 
+const SHORT_DOC_SENTENCES = 30;
+
 /**
  * Formats the "prepared" and "download" status lines cleanly so large books,
  * uncached models, and Studio-only starts never look stuck at "Preparing file: 0%".
@@ -211,14 +213,14 @@ export function formatPrepStatus({
   if (!total) return { preparedText: '', downloadText: '', canPrepareFull: false };
 
   const canPrepareFull = !complete && buffered && !prepareAll && !studioOnly && !mixedSpeeds;
-  const readyStr = ready.toLocaleString();
-  const totalStr = total.toLocaleString();
+  const readyStr = ready.toLocaleString('en-US');
+  const totalStr = total.toLocaleString('en-US');
 
   let preparedText;
   if (complete) preparedText = 'All prepared';
   else if (studioOnly && studioState !== 'ready') {
     preparedText = studioState === 'error' || studioState === 'unset' ? 'Studio not available' : 'Waiting for studio…';
-  } else if (!studioOnly && !engineReady) {
+  } else if (!studioOnly && !engineReady && ready === 0) {
     preparedText = modelStarted ? 'Loading voice model…' : 'Voice model not downloaded yet';
   } else if (buffered && !prepareAll) {
     preparedText = `Buffered ahead (${readyStr} of ${totalStr})`;
@@ -235,10 +237,11 @@ export function formatPrepStatus({
     else if (studioState !== 'ready' || ready === 0) downloadText = 'Waiting for the studio…';
     else downloadText = `Studio ready: ${readyStr} of ${totalStr}`;
   } else if (!engineReady) {
-    downloadText = modelStarted ? 'Waiting for the voice model…' : 'Download the voice model or press Play to start';
+    if (ready > 0) downloadText = `Studio ready: ${readyStr} of ${totalStr}`;
+    else downloadText = modelStarted ? 'Waiting for the voice model…' : 'Download the voice model or press Play to start';
   } else if (canPrepareFull) {
     downloadText = 'Buffering as you listen';
-  } else if (!prepareAll) {
+  } else if (!prepareAll && total >= SHORT_DOC_SENTENCES) {
     downloadText = ready > 0 ? `Buffering ahead (${readyStr} of ${totalStr})` : 'Buffering ahead…';
   } else {
     const pct = (ready / total) * 100;

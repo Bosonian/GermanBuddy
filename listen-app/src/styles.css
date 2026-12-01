@@ -12,6 +12,7 @@
   --ring-track: #d6dfda;
   --shadow: 0 -6px 24px rgb(40 30 10 / 0.08);
   --reading-font: 'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif;
+  --reading-size: 1.15rem;
   color-scheme: light dark;
 }
 
@@ -87,8 +88,60 @@ body {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
   flex-wrap: wrap;
+}
+
+.brand-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.studio-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+.studio-pill:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.studio-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+.studio-pill.is-ready .studio-dot {
+  background: var(--accent);
+}
+.studio-pill.is-starting .studio-dot {
+  background: #d99b26;
+  animation: studio-pulse 1.4s ease-in-out infinite;
+}
+.studio-pill.is-error .studio-dot {
+  background: #d14d3b;
+}
+.studio-pill.is-error {
+  border-color: rgb(209 77 59 / 0.4);
+  color: var(--text);
+}
+@keyframes studio-pulse {
+  50% {
+    opacity: 0.35;
+  }
 }
 
 .brand {
@@ -184,8 +237,8 @@ textarea,
   width: 100%;
   min-height: 42vh;
   font-family: var(--reading-font);
-  font-size: 1.15rem;
-  line-height: 1.65;
+  font-size: var(--reading-size);
+  line-height: 1.68;
   color: var(--text);
 }
 
@@ -235,6 +288,15 @@ textarea {
   flex: 1 1 12rem;
   max-width: 320px;
   font-size: 0.9rem;
+}
+.font-controls {
+  display: inline-flex;
+  gap: 4px;
+}
+.font-controls .button {
+  min-height: 36px;
+  padding: 4px 10px;
+  font-size: 0.85rem;
 }
 
 /* ---- sources: Open PDF and Read a link above the text box ---- */
@@ -342,6 +404,11 @@ textarea.drop-target {
   stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
+}
+.round.skip {
+  font-size: 0.78rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 .round.big {
   width: 64px;
@@ -676,11 +743,14 @@ input[type='range'] {
     gap: 8px;
   }
   .transport {
-    gap: 6px;
+    gap: 4px;
   }
   .round {
-    width: 44px;
-    height: 44px;
+    width: 40px;
+    height: 40px;
+  }
+  .round.skip {
+    font-size: 0.72rem;
   }
   .round.big {
     width: 52px;
@@ -690,11 +760,11 @@ input[type='range'] {
   .more {
     display: block;
     min-height: 44px;
-    max-width: 45%;
+    max-width: 42%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 0.9rem;
+    font-size: 0.85rem;
   }
   .settings {
     display: none;
@@ -729,6 +799,5 @@ input[type='range'] {
   .reading {
     min-height: 45vh;
     min-height: 45dvh;
-    font-size: 1.08rem;
   }
 }

@@ -37,7 +37,7 @@ GPU = os.environ.get("HS_GPU", "T4")
 SESSION = "hearshot"
 IDLE_MIN = float(os.environ.get("HS_IDLE_MIN", "45"))      # quiet minutes after the last line served
 WARM_MIN = float(os.environ.get("HS_WARM_MIN", "12"))      # quiet minutes after ready while no line was served yet
-MAX_SESSION_MIN = float(os.environ.get("HS_MAX_SESSION_MIN", "90"))
+MAX_SESSION_MIN = float(os.environ.get("HS_MAX_SESSION_MIN", "180"))
 DAILY_MIN = float(os.environ.get("HS_DAILY_MIN", "360"))
 MAX_TEXT = 400
 VOICES = {"af_aoede", "am_fenrir"}          # the voice samples the cell carries
@@ -147,11 +147,11 @@ class Machine:
     def __init__(self):
         self.state = "idle"; self.lock = threading.RLock(); self.line_lock = threading.Lock()
         self.started = self.last_work = self.ready_at = 0.0; self.error = None; self.lines = 0; self.stamps = {}
-        self.conn = Conn(); self.slow_path = 0; self.run_no = 0
+        self.conn = Conn(); self.slow_path = 0; self.run_no = 0; self.consecutive_failures = 0
         self.bringing = False; self.cancel = None; self.stage = ""   # a start under way; why it is no longer wanted; what it is doing
     def status(self):
         d = ledger(); now = time.time()
-        return dict(state=self.state, error=self.error, lines=self.lines, slow_path=self.slow_path,
+        return dict(state=self.state, error=self.error, lines=self.lines, slow_path=self.slow_path, batch=True,
                     up_s=round(now - self.started) if self.started else 0,
                     ready_after_s=round(self.ready_at - self.started) if self.ready_at else None,
                     quiet_s=round(now - self.last_work) if self.state == "ready" else None, quiet_limit_min=self.quiet_limit() if self.state in ("starting", "ready") else None,
@@ -164,7 +164,7 @@ class Machine:
         with self.lock:
             if self.state != "idle": return self.state   # "stopping" lasts until an earlier start has really ended
             if ledger()["minutes"] >= DAILY_MIN: self.error = "daily limit reached"; return "refused"
-            self.state = "starting"; self.error = None; self.started = time.time(); self.ready_at = 0.0; self.lines = 0
+            self.state = "starting"; self.error = None; self.started = time.time(); self.ready_at = 0.0; self.lines = 0; self.consecutive_failures = 0
             self.run_no += 1; self.bringing = True; self.cancel = None; self.stage = "making the machine"
             threading.Thread(target=self._bring_up, args=(self.run_no,), daemon=True).start(); return "starting"
     def _step(self, stage):
@@ -222,21 +222,43 @@ class Machine:
         ok, out = colab("stop", "-s", SESSION, timeout=120)
         if not ok and "not found" not in out.lower(): ok, out = colab("stop", "-s", SESSION, timeout=120)
         mins = self._running_min()
-        with self.lock: self.state = "idle"; self.started = 0.0; self.ready_at = 0.0; self.bringing = False; self.cancel = None
+        with self.lock: self.state = "idle"; self.started = 0.0; self.ready_at = 0.0; self.bringing = False; self.cancel = None; self.consecutive_failures = 0
         ledger_add(minutes=mins); log(f"stopped ({why}), {mins:.1f} min, tool said: {out.strip()[-80:]}")
+    def _record_failure(self, why="machine unresponsive", weight=1):
+        self.consecutive_failures += weight
+        if self.consecutive_failures >= 2 and self.state == "ready":
+            log(f"stopping after repeated failures ({why})")
+            threading.Thread(target=self.stop, args=(why,), daemon=True).start()
     def line(self, j):
         """Hands one request to the cell and waits for its answer. One at a time."""
         code = ("import json,os,time,base64\nD='/content/studio'\nj=json.loads(" + repr(json.dumps(j)) + ")\n"
-                "p=f\"{D}/jobs/{j['id']}.json\"; r=f\"{D}/audio/{j['id']}.json\"\n"
-                "if not os.path.exists(r) and not os.path.exists(p): open(p+'.tmp','w').write(json.dumps(j)); os.replace(p+'.tmp',p)\n"
-                "for _ in range(1150):\n    if os.path.exists(r): break\n    time.sleep(0.03)\n"
-                "out={'rec':None,'wav':None}\n"
-                "if os.path.exists(r):\n    with open(r) as f: out['rec']=json.load(f)\n    w=f\"{D}/audio/{j['id']}.wav\"\n"
-                "    if os.path.exists(w):\n        with open(w,'rb') as f: out['wav']=base64.b64encode(f.read()).decode()\n"
-                "print('HSRESULT'+json.dumps(out))")
+                "def _alive():\n"
+                "    pf=f'{D}/status/pid'\n"
+                "    if not os.path.exists(pf): return True\n"
+                "    try: os.kill(int(open(pf).read().strip()), 0); return True\n"
+                "    except ProcessLookupError: return False\n"
+                "    except Exception: return True\n"
+                "if not _alive(): print('HSDEAD')\n"
+                "else:\n"
+                "    p=f\"{D}/jobs/{j['id']}.json\"; r=f\"{D}/audio/{j['id']}.json\"\n"
+                "    if not os.path.exists(r) and not os.path.exists(p): open(p+'.tmp','w').write(json.dumps(j)); os.replace(p+'.tmp',p)\n"
+                "    dead=False\n"
+                "    for idx in range(1150):\n"
+                "        if os.path.exists(r): break\n"
+                "        if idx % 33 == 32 and not _alive(): dead=True; break\n"
+                "        time.sleep(0.03)\n"
+                "    if dead: print('HSDEAD')\n"
+                "    else:\n"
+                "        out={'rec':None,'wav':None}\n"
+                "        if os.path.exists(r):\n"
+                "            with open(r) as f: out['rec']=json.load(f)\n"
+                "            w=f\"{D}/audio/{j['id']}.wav\"\n"
+                "            if os.path.exists(w):\n"
+                "                with open(w,'rb') as f: out['wav']=base64.b64encode(f.read()).decode()\n"
+                "        print('HSRESULT'+json.dumps(out))")
         with self.line_lock:
             if self.state != "ready": return None, dict(error=f"not ready ({self.state})")
-            t = time.time(); m = None
+            t = time.time(); m = None; out = ""; dead = False
             # Twice over the kept-open connection; the slow way only when that connection cannot
             # be opened at all. Kept under the app's own patience (90 s), so requests do not pile up.
             for attempt in (1, 2):
@@ -244,15 +266,98 @@ class Machine:
                 ok, out = self.conn.run(code, timeout=38)
                 if out == "no connection":
                     self.slow_path += 1; ok, out = on_machine(code, timeout=45)
+                if "HSDEAD" in (out or ""):
+                    dead = True
+                    log(f"line {j['id']}: studio cell process died")
+                    break
                 m = re.search(r"HSRESULT(\{.*\})", out or "")
                 if m: break
                 log(f"line {j['id']}: attempt {attempt} got no answer ({str(out)[-80:]})")
-        if not m: return None, dict(error="no answer from the machine", detail=out[-200:])
-        res = json.loads(m.group(1))
-        if res["rec"]: self.last_work = time.time()   # only real work keeps the machine
-        rec = res["rec"] or dict(error="no result in 35 s")
-        rec["helper_s"] = round(time.time() - t, 2); self.lines += 1; ledger_add(lines=1)
-        return (base64.b64decode(res["wav"]) if res["wav"] else None), rec
+            if dead:
+                self._record_failure("cell process died", weight=2)
+                return None, dict(error="studio cell died", state="stopping")
+            if not m:
+                self._record_failure("machine unresponsive", weight=1)
+                return None, dict(error="no answer from the machine", detail=(out or "")[-200:])
+            res = json.loads(m.group(1))
+            if not res["rec"]:
+                self._record_failure("no result in 35 s", weight=1)
+                return None, dict(error="no result in 35 s")
+            self.consecutive_failures = 0
+            self.last_work = time.time()
+            rec = res["rec"]
+            rec["helper_s"] = round(time.time() - t, 2); self.lines += 1; ledger_add(lines=1)
+            return (base64.b64decode(res["wav"]) if res["wav"] else None), rec
+    def batch_lines(self, jobs):
+        """Submits 1..6 line requests in a single machine round-trip and returns per-job results."""
+        code = ("import json,os,time,base64\nD='/content/studio'\njobs=json.loads(" + repr(json.dumps(jobs)) + ")\n"
+                "def _alive():\n"
+                "    pf=f'{D}/status/pid'\n"
+                "    if not os.path.exists(pf): return True\n"
+                "    try: os.kill(int(open(pf).read().strip()), 0); return True\n"
+                "    except ProcessLookupError: return False\n"
+                "    except Exception: return True\n"
+                "if not _alive(): print('HSDEAD')\n"
+                "else:\n"
+                "    for j in jobs:\n"
+                "        p=f\"{D}/jobs/{j['id']}.json\"; r=f\"{D}/audio/{j['id']}.json\"\n"
+                "        if not os.path.exists(r) and not os.path.exists(p): open(p+'.tmp','w').write(json.dumps(j)); os.replace(p+'.tmp',p)\n"
+                "    dead=False\n"
+                "    for idx in range(2150):\n"
+                "        if all(os.path.exists(f\"{D}/audio/{j['id']}.json\") for j in jobs): break\n"
+                "        if idx % 33 == 32 and not _alive(): dead=True; break\n"
+                "        time.sleep(0.03)\n"
+                "    if dead: print('HSDEAD')\n"
+                "    else:\n"
+                "        items=[]\n"
+                "        for j in jobs:\n"
+                "            jid=j['id']; r=f\"{D}/audio/{jid}.json\"; w=f\"{D}/audio/{jid}.wav\"\n"
+                "            item={'id':jid,'rec':None,'wav':None}\n"
+                "            if os.path.exists(r):\n"
+                "                with open(r) as f: item['rec']=json.load(f)\n"
+                "                if os.path.exists(w):\n"
+                "                    with open(w,'rb') as f: item['wav']=base64.b64encode(f.read()).decode()\n"
+                "            items.append(item)\n"
+                "        print('HSRESULTS'+json.dumps(items))")
+        with self.line_lock:
+            if self.state != "ready": return False, dict(error=f"not ready ({self.state})")
+            t = time.time()
+            ok, out = self.conn.run(code, timeout=68)
+            if out == "no connection":
+                self.slow_path += 1; ok, out = on_machine(code, timeout=75)
+            if "HSDEAD" in (out or ""):
+                self._record_failure("cell process died", weight=2)
+                return False, dict(error="studio cell died", state="stopping")
+            m = re.search(r"HSRESULTS(\[.*\])", out or "")
+            if not m:
+                self._record_failure("machine unresponsive", weight=1)
+                return False, dict(error="no answer from the machine", detail=(out or "")[-200:])
+            raw_items = json.loads(m.group(1))
+            results = []
+            got_any = False
+            helper_s = round(time.time() - t, 2)
+            for item in raw_items:
+                jid = item.get("id")
+                rec = item.get("rec")
+                wav_b64 = item.get("wav")
+                if not rec:
+                    results.append(dict(id=jid, status=503, rec=dict(error="no result in 65 s")))
+                    continue
+                got_any = True
+                rec["helper_s"] = helper_s
+                self.lines += 1; ledger_add(lines=1)
+                if wav_b64:
+                    results.append(dict(id=jid, status=200, wav_b64=wav_b64, rec=rec))
+                elif "error" in rec and "result" not in rec:
+                    results.append(dict(id=jid, status=503, rec=rec))
+                else:
+                    results.append(dict(id=jid, status=422, rec=rec))
+            if got_any:
+                self.consecutive_failures = 0
+                self.last_work = time.time()
+            else:
+                self._record_failure("no result in 65 s", weight=1)
+            return True, results
     def watch(self):
         while True: time.sleep(20); self.check()
     def check(self):
@@ -465,7 +570,15 @@ def read_request(raw, fetch=fetch_page):
 
 # ---------- the door ----------
 MAX_BODY = 4000   # bytes in a request body
+MAX_BATCH_BODY = 16000
+MAX_BATCH = 6
 hits = []
+def _parse_job(j):
+    text = str(j["text"]); voice = str(j["voice"])
+    jid = re.sub(r"[^A-Za-z0-9_-]", "", str(j.get("id") or f"l{int(time.time() * 1000)}"))[:60]
+    assert jid and voice in VOICES and 0 < len(text) <= MAX_TEXT
+    return dict(id=jid, voice=voice, text=text, kind="laugh" if j.get("kind") == "laugh" else "speech",
+                expect=str(j.get("expect") or "")[:MAX_TEXT], seed=int(j.get("seed") or 1))
 def too_fast():
     now = time.time(); hits[:] = [t for t in hits if now - t < 60]; hits.append(now); return len(hits) > RATE_PER_MIN
 class H(BaseHTTPRequestHandler):
@@ -502,7 +615,8 @@ class H(BaseHTTPRequestHandler):
         # No Content-Length: no body. One that is not a plain number or is over the limit, or any Transfer-Encoding
         # (its body would never be read): refused before anything is read.
         cl = self.headers.get("Content-Length")
-        if self.headers.get("Transfer-Encoding") is not None or cl is not None and (not re.fullmatch(r"[0-9]{1,6}", cl.strip()) or int(cl) > MAX_BODY):
+        body_limit = MAX_BATCH_BODY if self.path == "/lines" else MAX_BODY
+        if self.headers.get("Transfer-Encoding") is not None or cl is not None and (not re.fullmatch(r"[0-9]{1,6}", cl.strip()) or int(cl) > body_limit):
             return self._send(400, dict(error="bad request"))
         n = int(cl or 0); raw = self.rfile.read(n) if n else b""
         if self.path == "/start":
@@ -511,17 +625,24 @@ class H(BaseHTTPRequestHandler):
             threading.Thread(target=M.stop, daemon=True).start(); return self._send(200, dict(stop="asked"))
         if self.path == "/line":
             try:
-                j = json.loads(raw); text = str(j["text"]); voice = str(j["voice"])
-                jid = re.sub(r"[^A-Za-z0-9_-]", "", str(j.get("id") or f"l{int(time.time() * 1000)}"))[:60]
-                assert jid and voice in VOICES and 0 < len(text) <= MAX_TEXT
-                job = dict(id=jid, voice=voice, text=text, kind="laugh" if j.get("kind") == "laugh" else "speech",
-                           expect=str(j.get("expect") or "")[:MAX_TEXT], seed=int(j.get("seed") or 1))
+                job = _parse_job(json.loads(raw))
             except Exception:
                 return self._send(400, dict(error="bad request"))
             wav, rec = M.line(job)
             if "error" in rec and wav is None and "result" not in rec: return self._send(503, rec)
             if wav is None: return self._send(422, rec)
             return self._send(200, wav, "audio/wav", {"X-Hearshot-Result": json.dumps(dict(result=rec.get("result"), helper_s=rec.get("helper_s")))})
+        if self.path == "/lines":
+            try:
+                body = json.loads(raw)
+                items = body["lines"]
+                assert isinstance(items, list) and 1 <= len(items) <= MAX_BATCH
+                jobs = [_parse_job(item) for item in items]
+            except Exception:
+                return self._send(400, dict(error="bad request"))
+            ok, out = M.batch_lines(jobs)
+            if not ok: return self._send(503, out)
+            return self._send(200, dict(results=out))
         if self.path == "/read":
             code, body = read_request(raw); return self._send(code, body)
         self._send(404, dict(error="unknown"))

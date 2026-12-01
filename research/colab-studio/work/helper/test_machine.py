@@ -165,6 +165,48 @@ class Watch(Base):
         self.m.started = time.time() - (H.MAX_SESSION_MIN * 60 + 1); self.m.check(); self.assertEqual(self.calls(), ["new"])
         del self.t.hold["new"]; go.set(); until(lambda: self.m.state == "ready")
 
+class LineRecoveryAndBatch(Base):
+    def test_dead_cell_stops_machine_immediately(self):
+        self.m.start(); until(lambda: self.m.state == "ready")
+        self.m.conn.run = lambda code, timeout=38: (True, "HSDEAD\n")
+        wav, rec = self.m.line(dict(id="l1", voice="af_aoede", text="Hello.", expect="Hello.", kind="speech", seed=1))
+        self.assertIsNone(wav)
+        self.assertEqual(rec["error"], "studio cell died")
+        until(lambda: self.m.state == "idle")
+        self.assertEqual(self.m.lines, 0)
+    def test_two_timeouts_stop_machine_without_counting_lines(self):
+        self.m.start(); until(lambda: self.m.state == "ready")
+        self.m.conn.run = lambda code, timeout=38: (False, "timeout")
+        wav1, rec1 = self.m.line(dict(id="l1", voice="af_aoede", text="Hello.", expect="Hello.", kind="speech", seed=1))
+        self.assertIsNone(wav1)
+        self.assertEqual(self.m.state, "ready")
+        self.assertEqual(self.m.lines, 0)
+        wav2, rec2 = self.m.line(dict(id="l2", voice="af_aoede", text="World.", expect="World.", kind="speech", seed=1))
+        self.assertIsNone(wav2)
+        until(lambda: self.m.state == "idle")
+        self.assertEqual(self.m.lines, 0)
+    def test_batch_lines_processes_multiple_jobs_in_one_roundtrip(self):
+        import base64
+        self.m.start(); until(lambda: self.m.state == "ready")
+        self.assertEqual(self.m.status()["batch"], True)
+        wav_b64 = base64.b64encode(b"RIFFtest").decode()
+        payload = json.dumps([
+            dict(id="j1", rec=dict(result="ok"), wav=wav_b64),
+            dict(id="j2", rec=dict(result="fallback"), wav=None),
+        ])
+        self.m.conn.run = lambda code, timeout=68: (True, "HSRESULTS" + payload)
+        ok, results = self.m.batch_lines([
+            dict(id="j1", voice="af_aoede", text="One.", expect="One.", kind="speech", seed=1),
+            dict(id="j2", voice="af_aoede", text="Two.", expect="Two.", kind="speech", seed=1),
+        ])
+        self.assertTrue(ok)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["status"], 200)
+        self.assertEqual(results[0]["wav_b64"], wav_b64)
+        self.assertEqual(results[1]["status"], 422)
+        self.assertEqual(self.m.lines, 2)
+        self.assertEqual(self.ledger()["lines"], 2)
+
 if __name__ == "__main__":
     try: unittest.main(verbosity=1)
     finally: shutil.rmtree(TMP, ignore_errors=True)

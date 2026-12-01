@@ -237,11 +237,13 @@ test('a sentence too long for one line is asked for in parts and heard as one cl
     { index: 1, samples: SAMPLES, skipped: false },
   ]);
 
-  // Without Studio only it stays with the device, as before.
+  // In hybrid mode too, long sentences are split into parts and acted by the studio.
   const before = setup([long, 'Two.'], (path) => ready(path) ?? audio(), { only: false });
   before.reader.go('waiting');
   await settle();
-  assert.deepEqual(lines(before.calls), ['Two.']);
+  const hybridAsked = lines(before.calls);
+  assert.equal(hybridAsked.length, parts + 1);
+  assert.ok(hybridAsked.every((text) => text.length <= MAX_LINE));
 });
 
 test('one refused part passes the whole long sentence over', async () => {

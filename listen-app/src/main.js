@@ -23,6 +23,8 @@ import { Studio, parseLink } from './studio/studio.js';
 const $ = (id) => document.getElementById(id);
 const ui = {
   engineStatus: $('engine-status'),
+  studioPill: $('studio-pill'),
+  studioPillText: $('studio-pill-text'),
   modelCard: $('model-card'),
   modelText: $('model-text'),
   modelProgressWrap: $('model-progress-wrap'),
@@ -33,6 +35,8 @@ const ui = {
   wordCount: $('word-count'),
   reading: $('reading'),
   chapterSelect: $('chapter-select'),
+  fontSmaller: $('font-smaller'),
+  fontLarger: $('font-larger'),
   editButton: $('edit-button'),
   clearButton: $('clear-button'),
   player: document.querySelector('.player'),
@@ -43,9 +47,11 @@ const ui = {
   positionText: $('position-text'),
   preparedText: $('prepared-text'),
   prev: $('prev-button'),
+  back15: $('back15-button'),
   play: $('play-button'),
   waitRing: $('wait-ring'),
   waitStatus: $('wait-status'),
+  fwd15: $('fwd15-button'),
   next: $('next-button'),
   stop: $('stop-button'),
   more: $('more-button'),
@@ -118,7 +124,7 @@ const supported = typeof Worker !== 'undefined' && typeof WebAssembly !== 'undef
 if (!supported) {
   ui.engineStatus.textContent = 'This browser is not supported';
   showMessage('Sorry, this browser can’t run Hearshot. Please open it in a recent version of Chrome, Edge, Firefox or Safari.');
-  for (const b of [ui.play, ui.prev, ui.next, ui.stop]) b.disabled = true;
+  for (const b of [ui.play, ui.prev, ui.back15, ui.fwd15, ui.next, ui.stop]) b.disabled = true;
   throw new Error('Unsupported browser');
 }
 
@@ -199,8 +205,13 @@ function loadPrior() {
     reader.prior = [];
   }
 }
-function savePrior() {
+const PRIOR_SAVE_MIN_MS = 5000;
+let lastPriorSaveAt = 0;
+function savePrior(force = false) {
   if (!engine.device || !reader.stats.length || params.has('slowdown') || params.has('threads')) return;
+  const now = performance.now();
+  if (!force && now - lastPriorSaveAt < PRIOR_SAVE_MIN_MS) return;
+  lastPriorSaveAt = now;
   const calls = reader.stats.slice(-8).map(({ tokens, ms }) => ({ tokens, ms: Math.round(ms) }));
   settings.set(priorKey({ device: engine.device, dtype: engine.dtype }), JSON.stringify(calls));
 }
@@ -373,6 +384,7 @@ let loadedText = null; // the text the reader currently holds
 let sentenceEls = []; // cached <span class="sentence"> elements for O(1) highlight updates
 let docMeta = { title: '', headings: [] };
 let pendingSourceMeta = null;
+let puttingSourceText = false;
 let charSuffix = null; // cumulative char suffix sums for O(1) remaining time
 let chapters = []; // [{ title, index }] for chapter jump dropdown
 let lastSentencePara = null;
@@ -383,10 +395,7 @@ function scheduleSessionSave(immediate = false) {
   if (!sessionStore || !loadedText || !reader.sentences.length) return;
   clearTimeout(saveSessionTimer);
   const saveNow = () => {
-    sessionStore.save({
-      text: loadedText,
-      title: docMeta.title,
-      headings: docMeta.headings,
+    sessionStore.savePosition({
       current: reader.current,
       total: reader.sentences.length,
     });
@@ -458,7 +467,14 @@ function loadText() {
   renderChapters();
   reader.load(sentences);
   loadedText = text;
-  scheduleSessionSave();
+  clearTimeout(saveSessionTimer);
+  sessionStore?.saveDoc({
+    text: loadedText,
+    title: docMeta.title,
+    headings: docMeta.headings,
+    current: reader.current,
+    total: sentences.length,
+  });
   if (navigator.mediaSession) {
     navigator.mediaSession.metadata = new MediaMetadata({ title: docMeta.title || sentences[0].text.slice(0, 80), artist: 'Hearshot' });
   }
@@ -509,6 +525,7 @@ function showEditor() {
 let typingTimer = null;
 const prepareText = () => ui.text.value.trim() && loadText();
 ui.text.addEventListener('input', (event) => {
+  if (!puttingSourceText) pendingSourceMeta = null;
   updateWordCount();
   clearTimeout(typingTimer);
   if (event.inputType === 'insertFromPaste' || event.inputType === 'insertFromDrop') prepareText();
@@ -563,7 +580,12 @@ function putSourceText(text, meta = null) {
   pendingSourceMeta = meta;
   ui.text.value = text;
   ui.text.scrollTop = 0;
-  ui.text.dispatchEvent(new InputEvent('input', { inputType: 'insertFromPaste' }));
+  puttingSourceText = true;
+  try {
+    ui.text.dispatchEvent(new InputEvent('input', { inputType: 'insertFromPaste' }));
+  } finally {
+    puttingSourceText = false;
+  }
 }
 
 /**
@@ -927,6 +949,8 @@ ui.play.addEventListener('click', () => {
   else play();
 });
 ui.prev.addEventListener('click', () => reader.previous());
+ui.back15.addEventListener('click', () => reader.skipSeconds(-15));
+ui.fwd15.addEventListener('click', () => reader.skipSeconds(15));
 ui.next.addEventListener('click', () => reader.next());
 ui.stop.addEventListener('click', () => reader.stop());
 
@@ -936,12 +960,37 @@ document.addEventListener('keydown', (event) => {
   if (event.key === ' ' && tag !== 'BUTTON' && tag !== 'SUMMARY') {
     event.preventDefault();
     if (!event.repeat) ui.play.click(); // holding the key down is not several taps
+  } else if (event.key === '[' || (event.shiftKey && event.key === 'ArrowLeft')) {
+    reader.skipSeconds(-15);
+  } else if (event.key === ']' || (event.shiftKey && event.key === 'ArrowRight')) {
+    reader.skipSeconds(15);
   } else if (event.key === 'ArrowLeft') reader.previous();
   else if (event.key === 'ArrowRight') reader.next();
 });
 
+function updateMediaPosition() {
+  if (!navigator.mediaSession?.setPositionState || !charSuffix || !reader.sentences.length) return;
+  const total = estimateRemainingSeconds(charSuffix, 0, 1);
+  const left = estimateRemainingSeconds(charSuffix, reader.current, 1);
+  const duration = Math.max(1, total);
+  const position = Math.max(0, Math.min(duration, total - left));
+  try {
+    navigator.mediaSession.setPositionState({ duration, playbackRate: reader.tempo, position });
+  } catch {
+    /* setPositionState unsupported or invalid state */
+  }
+}
+
 if (navigator.mediaSession) {
-  const handlers = { play, pause: () => reader.pause(), previoustrack: () => reader.previous(), nexttrack: () => reader.next(), stop: () => reader.stop() };
+  const handlers = {
+    play,
+    pause: () => reader.pause(),
+    previoustrack: () => reader.previous(),
+    nexttrack: () => reader.next(),
+    seekbackward: (details) => reader.skipSeconds(-(details?.seekOffset || 15)),
+    seekforward: (details) => reader.skipSeconds(details?.seekOffset || 15),
+    stop: () => reader.stop(),
+  };
   for (const [action, handler] of Object.entries(handlers)) {
     try {
       navigator.mediaSession.setActionHandler(action, handler);
@@ -950,6 +999,28 @@ if (navigator.mediaSession) {
     }
   }
 }
+
+// ---- reading font size ------------------------------------------------------
+
+const MIN_FONT_REM = 0.95;
+const MAX_FONT_REM = 1.6;
+let readingFontRem = Math.min(MAX_FONT_REM, Math.max(MIN_FONT_REM, Number(settings.get('fontSize', '1.15')) || 1.15));
+function applyReadingFontSize(save = false) {
+  readingFontRem = Math.round(Math.min(MAX_FONT_REM, Math.max(MIN_FONT_REM, readingFontRem)) * 100) / 100;
+  document.documentElement.style.setProperty('--reading-size', `${readingFontRem.toFixed(2)}rem`);
+  ui.fontSmaller.disabled = readingFontRem <= MIN_FONT_REM + 0.01;
+  ui.fontLarger.disabled = readingFontRem >= MAX_FONT_REM - 0.01;
+  if (save) settings.set('fontSize', readingFontRem.toFixed(2));
+}
+applyReadingFontSize(false);
+ui.fontSmaller.addEventListener('click', () => {
+  readingFontRem -= 0.1;
+  applyReadingFontSize(true);
+});
+ui.fontLarger.addEventListener('click', () => {
+  readingFontRem += 0.1;
+  applyReadingFontSize(true);
+});
 
 // ---- tempo, voice, sleep timer and wake lock -------------------------------
 
@@ -972,7 +1043,8 @@ function updateMoreText() {
   ui.moreText.textContent = `${voiceName(ui.voice.value)} · ${reader.tempo.toFixed(2)}×${sleep ? ` · ${sleep}` : ''}`;
 }
 
-function setTempo(value) {
+let tempoSaveTimer = null;
+function setTempo(value, { immediate = false } = {}) {
   const tempo = Math.min(2.5, Math.max(0.5, Number(value) || 1));
   ui.tempo.value = tempo;
   ui.tempoValue.textContent = `${tempo.toFixed(2)}×`;
@@ -980,14 +1052,18 @@ function setTempo(value) {
     chip.setAttribute('aria-pressed', String(Math.abs(Number(chip.dataset.tempo) - tempo) < 0.001));
   }
   reader.setTempo(tempo);
-  settings.set('tempo', tempo);
+  clearTimeout(tempoSaveTimer);
+  if (immediate) settings.set('tempo', tempo);
+  else tempoSaveTimer = setTimeout(() => settings.set('tempo', tempo), 250);
   updateMoreText();
   if (reader.sentences.length) updateProgress();
+  updateMediaPosition();
 }
 ui.tempo.addEventListener('input', () => setTempo(ui.tempo.value));
+ui.tempo.addEventListener('change', () => setTempo(ui.tempo.value, { immediate: true }));
 ui.tempoPresets.addEventListener('click', (event) => {
   const chip = event.target.closest('.chip[data-tempo]');
-  if (chip) setTempo(chip.dataset.tempo);
+  if (chip) setTempo(chip.dataset.tempo, { immediate: true });
 });
 
 // Screen Wake Lock: keeps a phone awake while playing so the browser does not
@@ -1080,6 +1156,24 @@ function updateStudio() {
   ui.studioStatus.hidden = !on;
   ui.studioOnlyField.hidden = ui.studioOnlyHelp.hidden = !on;
   const made = reader.studioCount;
+
+  // Header status pill is visible whenever Studio voice is enabled (hybrid or Studio-only).
+  ui.studioPill.hidden = !on;
+  if (on) {
+    const trouble = studio.state === 'error' || (studio.state === 'ready' && Boolean(studio.note));
+    ui.studioPill.classList.toggle('is-ready', studio.state === 'ready' && !studio.note);
+    ui.studioPill.classList.toggle('is-starting', studio.state === 'starting');
+    ui.studioPill.classList.toggle('is-error', trouble);
+    ui.studioPill.classList.toggle('is-idle', studio.state === 'idle' || studio.state === 'unset');
+    let pillText;
+    if (trouble) pillText = 'Studio · Retry';
+    else if (studio.state === 'ready') pillText = made ? `Studio · ${made}/${reader.sentences.length}` : 'Studio · Ready';
+    else if (studio.state === 'starting') pillText = 'Studio · Starting…';
+    else if (studio.state === 'unset') pillText = 'Studio · Set link';
+    else pillText = 'Studio · Idle';
+    setText(ui.studioPillText, pillText);
+  }
+
   if (studioOnly) {
     const skipped = reader.studioSkipped;
     const passed = skipped ? ` · ${skipped} skipped (the studio could not make ${skipped === 1 ? 'it' : 'them'})` : '';
@@ -1090,6 +1184,20 @@ function updateStudio() {
   const ready = made ? `Studio voice ready · ${made} of ${reader.sentences.length} sentences acted` : 'Studio voice ready.';
   ui.studioStatus.textContent = studio.note || (studio.state === 'ready' ? ready : STUDIO_TEXT[studio.state] ?? '');
 }
+
+ui.studioPill.addEventListener('click', () => {
+  if (studio.state === 'error' || studio.state === 'idle' || (studio.state === 'ready' && studio.note)) {
+    studio.retry();
+    return;
+  }
+  const prefs = document.querySelector('details.prefs');
+  if (prefs) {
+    prefs.open = true;
+    prefs.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+  if (studio.state === 'unset') ui.studioLink.focus();
+  else ui.studioOnly.focus();
+});
 
 // "Studio only" (off unless switched on): the voice on this device is not used
 // at all, which saves a phone's power and memory. It counts only while the
@@ -1190,7 +1298,9 @@ ui.download.addEventListener('click', () => {
 let highlighted = null;
 let lastAriaPct = -1;
 let userScrolledAway = false;
-let programmaticScrollUntil = 0;
+let isProgrammaticScroll = false;
+let programmaticScrollTimer = null;
+let scrollRaf = 0;
 let scrubbing = false;
 let scrubIndex = 0;
 
@@ -1198,23 +1308,40 @@ function setText(el, text) {
   if (el.textContent !== text) el.textContent = text;
 }
 
+function clearProgrammaticScroll() {
+  isProgrammaticScroll = false;
+  clearTimeout(programmaticScrollTimer);
+  programmaticScrollTimer = null;
+}
+
 function scrollToHighlighted() {
   if (!highlighted) return;
   const smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches;
-  programmaticScrollUntil = performance.now() + (smooth ? 700 : 120);
+  isProgrammaticScroll = true;
+  clearTimeout(programmaticScrollTimer);
+  programmaticScrollTimer = setTimeout(clearProgrammaticScroll, smooth ? 1500 : 150);
   highlighted.scrollIntoView({ block: 'center', behavior: smooth ? 'smooth' : 'auto' });
 }
 
-function syncFollowPill() {
+if ('onscrollend' in window) {
+  window.addEventListener('scrollend', clearProgrammaticScroll, { passive: true });
+}
+const onUserScrollIntent = () => {
+  if (isProgrammaticScroll) clearProgrammaticScroll();
+};
+window.addEventListener('wheel', onUserScrollIntent, { passive: true });
+window.addEventListener('touchstart', onUserScrollIntent, { passive: true });
+
+function syncFollowPill(box = null, playerTop = null) {
   if (!highlighted || ui.reading.hidden || reader.state === 'idle') {
     ui.follow.hidden = true;
     userScrolledAway = false;
     return;
   }
-  const box = highlighted.getBoundingClientRect();
-  const playerTop = ui.player.getBoundingClientRect().top;
-  const above = box.bottom < 0;
-  const below = box.top > playerTop;
+  const rect = box ?? highlighted.getBoundingClientRect();
+  const bottomLimit = playerTop ?? ui.player.getBoundingClientRect().top;
+  const above = rect.bottom < 0;
+  const below = rect.top > bottomLimit;
   if (!above && !below) {
     userScrolledAway = false;
     ui.follow.hidden = true;
@@ -1227,12 +1354,16 @@ function syncFollowPill() {
 window.addEventListener(
   'scroll',
   () => {
-    if (ui.reading.hidden || !highlighted || reader.state === 'idle') return;
-    if (performance.now() <= programmaticScrollUntil) return;
-    const box = highlighted.getBoundingClientRect();
-    const playerTop = ui.player.getBoundingClientRect().top;
-    if (box.bottom < 0 || box.top > playerTop) userScrolledAway = true;
-    syncFollowPill();
+    if (scrollRaf || ui.reading.hidden || !highlighted || reader.state === 'idle') return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      if (ui.reading.hidden || !highlighted || reader.state === 'idle') return;
+      if (isProgrammaticScroll) return;
+      const box = highlighted.getBoundingClientRect();
+      const playerTop = ui.player.getBoundingClientRect().top;
+      if (box.bottom < 0 || box.top > playerTop) userScrolledAway = true;
+      syncFollowPill(box, playerTop);
+    });
   },
   { passive: true },
 );
@@ -1318,10 +1449,10 @@ function updateHighlight() {
   const box = highlighted.getBoundingClientRect();
   const playerTop = ui.player.getBoundingClientRect().top;
   if (box.top < 0 || box.bottom > playerTop) {
-    if (userScrolledAway) syncFollowPill();
+    if (userScrolledAway) syncFollowPill(box, playerTop);
     else scrollToHighlighted();
   } else {
-    syncFollowPill();
+    syncFollowPill(box, playerTop);
   }
 }
 
@@ -1384,9 +1515,13 @@ function updateState() {
   ui.play.title = `${label} (space)`;
   if (navigator.mediaSession) navigator.mediaSession.playbackState = active ? 'playing' : 'paused';
   syncWakeLock();
-  if (reader.state === 'paused') scheduleSessionSave(true);
+  if (reader.state === 'paused') {
+    scheduleSessionSave(true);
+    savePrior(true);
+  }
   updateHighlight();
   updateProgress();
+  updateMediaPosition();
 }
 
 reader.addEventListener('state', updateState);
@@ -1399,12 +1534,13 @@ reader.addEventListener('sentence', () => {
   updateChapterSelect();
   updateHighlight();
   updateProgress();
+  updateMediaPosition();
   scheduleSessionSave();
 });
 reader.addEventListener('generated', () => {
   updateProgress();
   updateStatus();
-  savePrior();
+  savePrior(reader.complete);
   if (reader.stats.length) removePreviousModel();
 });
 

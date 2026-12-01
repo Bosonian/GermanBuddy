@@ -97,9 +97,12 @@ const isNote = (el) =>
   /\b(footnote|endnote|rearnote|doc-footnote|doc-endnote)\b/.test(epubType(el)) ||
   /(^|\s)(footnotes?|endnotes?)(\s|$)/i.test(attr(el, 'class')) ||
   /^(footnote|fn|endnote)[-_]?\d+/i.test(attr(el, 'id'));
-const FOOTNOTE_HREF = /#(?:fn|footnote|note|endnote|ftn|ref)[-_a-z0-9]*/i;
+const FOOTNOTE_HREF = /#(?:fn|footnote|note|endnote|ftn|ref)[-_]?\d+$/i;
 const FOOTNOTE_MARKER_TEXT = /^[\[(]?(?:\d+|[ivx]+|[*†‡§¶]+)[\])]?$/i;
-const isNoteLink = (el) => localNameOf(el) === 'a' && FOOTNOTE_HREF.test(attr(el, 'href'));
+const isNoteLink = (el) =>
+  localNameOf(el) === 'a' &&
+  FOOTNOTE_HREF.test(attr(el, 'href')) &&
+  FOOTNOTE_MARKER_TEXT.test((el.textContent || '').trim());
 const isNoteRef = (el) => {
   if (/\b(noteref|doc-noteref)\b/.test(epubType(el))) return true;
   if (isNoteLink(el)) return true;
@@ -310,6 +313,24 @@ export function hasDrm(encryptionXml, Parser) {
 
 const headingSentence = (text) => (/[.!?…]["'”’)\]]*$/.test(text) ? text : text.replace(/\s*[:;,–—-]+$/, '') + '.');
 
+const NON_CHAPTER_TYPE = /\b(?:cover|titlepage|halftitlepage|copyright-page|imprint|colophon|toc|landmarks|loi|lot)\b/;
+const NON_CHAPTER_TITLE = /^(?:cover(?:\s+page|\s+image)?|title\s*page|half[\s-]*title|copyright(?:\s+page)?|table\s+of\s+contents|contents|toc|colophon|imprint|front\s*matter|back\s*matter|list\s+of\s+(?:illustrations|figures|tables))$/i;
+const MIN_TOC_CHAPTER_WORDS = 15;
+
+function nonWsLength(s) {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 32) n++;
+  return n;
+}
+
+function isNonChapterDoc(doc) {
+  const body = doc.body || findFirst(doc, 'body') || doc.documentElement;
+  if (!body) return false;
+  if (NON_CHAPTER_TYPE.test(epubType(body))) return true;
+  if (body.children?.length === 1 && NON_CHAPTER_TYPE.test(epubType(body.children[0]))) return true;
+  return false;
+}
+
 /**
  * Maps each spine XHTML path (lowercase) to its first table-of-contents label,
  * reading EPUB 3 `nav` documents or EPUB 2 `toc.ncx` files. Helps books that
@@ -497,8 +518,19 @@ export async function extractEpub(
       const blocks = htmlToBlocks(doc, { chapter: i + 1 });
       const text = repairForApp(listeningText(blocks, DEFAULT_SETTINGS)).trim();
       if (text) {
-        const heading = blocks.find((b) => b.type === 'heading')?.text || tocByPath.get(path.toLowerCase()) || '';
-        chapters.push({ index: chapters.length + 1, title: heading, words: countWords(text) });
+        const words = countWords(text);
+        const nonChapter = isNonChapterDoc(doc);
+        const rawHeading = blocks.find((b) => b.type === 'heading')?.text || '';
+        let heading = '';
+        if (rawHeading && !nonChapter && !NON_CHAPTER_TITLE.test(rawHeading)) {
+          heading = rawHeading;
+        } else if (!rawHeading && !nonChapter) {
+          const tocTitle = tocByPath.get(path.toLowerCase()) || '';
+          if (tocTitle && !NON_CHAPTER_TITLE.test(tocTitle) && (words >= MIN_TOC_CHAPTER_WORDS || text.toLowerCase().includes(tocTitle.toLowerCase()))) {
+            heading = tocTitle;
+          }
+        }
+        chapters.push({ index: chapters.length + 1, title: heading, words });
         chapterTexts.push(text);
       }
     } else if (skippedEntries.has(path.toLowerCase())) {
@@ -522,13 +554,16 @@ export async function extractEpub(
   if (author && !opening.includes(author.toLowerCase())) head.push(`By ${author.replace(/\.$/, '')}.`);
 
   const text = [...head, ...chapterTexts].join('\n\n');
-  // Record each chapter's normalized position (0..1) in the joined text so the
-  // chapter jump menu can land on the real chapter even if front matter holds a
-  // printed table of contents with identical chapter titles.
-  let offset = head.length ? head.join('\n\n').length + 2 : 0;
+  // Record each chapter's normalized position (0..1) over non-whitespace chars
+  // (matching ux.js detectChapters' exact unit so whitespace-heavy front matter
+  // never skews chapter jump targets).
+  const headNonWs = head.reduce((sum, s) => sum + nonWsLength(s), 0);
+  const chapterNonWs = chapterTexts.map(nonWsLength);
+  const totalNonWs = headNonWs + chapterNonWs.reduce((a, b) => a + b, 0);
+  let accNonWs = headNonWs;
   for (let k = 0; k < chapters.length; k++) {
-    chapters[k].ratio = text.length ? offset / text.length : 0;
-    offset += chapterTexts[k].length + 2;
+    chapters[k].ratio = totalNonWs ? accNonWs / totalNonWs : 0;
+    accNonWs += chapterNonWs[k];
   }
   const words = countWords(text);
   const minutes = Math.max(1, Math.round(words / WPM));
