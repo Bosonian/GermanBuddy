@@ -32,6 +32,8 @@ jobs:
 
       - name: Install dependencies
         working-directory: listen-app
+        env:
+          ONNXRUNTIME_NODE_INSTALL_CUDA: skip
         run: npm ci
 
       - name: Run tests
