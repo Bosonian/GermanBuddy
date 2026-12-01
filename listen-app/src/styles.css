@@ -1,36 +1,71 @@
 :root {
-  --bg: #f5f2ec;
-  --surface: #fffdf9;
-  --text: #1f2421;
-  --muted: #5d655f;
-  --border: #e2dcd1;
-  --accent: #2f6f5e;
+  --bg: #f6f3ed;
+  --surface: #ffffff;
+  --surface-2: #f1ede5;
+  --text: #18201c;
+  --muted: #5a6560;
+  --border: #e5dfd4;
+  --accent: #1f6f5b;
+  --accent-hover: #185848;
   --accent-text: #ffffff;
-  --accent-soft: #d9eae2;
-  --ready: #c9d8d1;
-  --danger-soft: #f6e3dc;
-  --ring-track: #d6dfda;
-  --shadow: 0 -6px 24px rgb(40 30 10 / 0.08);
+  --accent-soft: #dff0e8;
+  --ready: #c7dcd3;
+  --danger-soft: #fae5de;
+  --ring-track: #d6e2dc;
+  --dock-bg: rgb(255 255 255 / 0.88);
+  --card-shadow: 0 2px 14px rgb(24 32 28 / 0.05);
+  --shadow: 0 -8px 28px rgb(24 32 28 / 0.08);
+  --play-shadow: 0 6px 18px rgb(31 111 91 / 0.28);
   --reading-font: 'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif;
   --reading-size: 1.15rem;
   color-scheme: light dark;
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #131615;
-    --surface: #1b1f1d;
-    --text: #e6eae6;
-    --muted: #9aa49d;
-    --border: #2d3431;
-    --accent: #7cc4ab;
-    --accent-text: #0f1f19;
-    --accent-soft: #23423a;
-    --ready: #2f4740;
-    --danger-soft: #3d2620;
-    --ring-track: #2c3a35;
-    --shadow: 0 -6px 24px rgb(0 0 0 / 0.4);
+  :root:not([data-theme='light']) {
+    --bg: #0f1412;
+    --surface: #171e1b;
+    --surface-2: #1f2824;
+    --text: #e8eeeb;
+    --muted: #93a19a;
+    --border: #28332e;
+    --accent: #68caa9;
+    --accent-hover: #7dd7b8;
+    --accent-text: #0c1d17;
+    --accent-soft: #1d3c32;
+    --ready: #27443b;
+    --danger-soft: #3d241d;
+    --ring-track: #263630;
+    --dock-bg: rgb(23 30 27 / 0.9);
+    --card-shadow: 0 2px 16px rgb(0 0 0 / 0.28);
+    --shadow: 0 -8px 28px rgb(0 0 0 / 0.44);
+    --play-shadow: 0 6px 20px rgb(0 0 0 / 0.45);
   }
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0f1412;
+  --surface: #171e1b;
+  --surface-2: #1f2824;
+  --text: #e8eeeb;
+  --muted: #93a19a;
+  --border: #28332e;
+  --accent: #68caa9;
+  --accent-hover: #7dd7b8;
+  --accent-text: #0c1d17;
+  --accent-soft: #1d3c32;
+  --ready: #27443b;
+  --danger-soft: #3d241d;
+  --ring-track: #263630;
+  --dock-bg: rgb(23 30 27 / 0.9);
+  --card-shadow: 0 2px 16px rgb(0 0 0 / 0.28);
+  --shadow: 0 -8px 28px rgb(0 0 0 / 0.44);
+  --play-shadow: 0 6px 20px rgb(0 0 0 / 0.45);
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
 }
 
 * {
@@ -78,44 +113,79 @@ body {
   white-space: nowrap;
 }
 
-/* ---- header ---- */
+/* ---- header app bar ---- */
 
 .top {
   width: 100%;
-  max-width: 760px;
+  max-width: 780px;
   margin: 0 auto;
-  padding: 20px 16px 8px;
+  padding: 16px 16px 6px;
   display: flex;
-  align-items: baseline;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.top-bar {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
-  gap: 8px 12px;
+  gap: 10px 12px;
   flex-wrap: wrap;
 }
 
 .brand-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
+  min-width: 0;
+}
+
+.brand-mark {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  color: var(--accent);
+}
+
+.brand {
+  margin: 0;
+  font-family: var(--reading-font);
+  font-weight: 700;
+  font-size: 1.5rem;
+  letter-spacing: -0.01em;
+  line-height: 1.1;
+}
+
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
 .studio-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 28px;
-  padding: 3px 10px;
+  gap: 7px;
+  min-height: 36px;
+  padding: 5px 13px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--surface);
-  color: var(--muted);
+  color: var(--text);
   font: inherit;
-  font-size: 0.78rem;
+  font-size: 0.84rem;
+  font-weight: 600;
   cursor: pointer;
+  touch-action: manipulation;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.04);
+  transition: border-color 0.15s, background-color 0.15s, transform 0.1s;
 }
 .studio-pill:hover {
   border-color: var(--accent);
-  color: var(--text);
+}
+.studio-pill:active {
+  transform: scale(0.97);
 }
 .studio-dot {
   width: 8px;
@@ -124,19 +194,31 @@ body {
   background: var(--muted);
   flex: none;
 }
+.studio-pill.is-off .studio-dot {
+  background: transparent;
+  border: 1.5px solid var(--muted);
+}
+.studio-pill.is-ready,
+.studio-pill.is-idle {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
 .studio-pill.is-ready .studio-dot {
   background: var(--accent);
+}
+.studio-pill.is-starting {
+  border-color: #d99b26;
 }
 .studio-pill.is-starting .studio-dot {
   background: #d99b26;
   animation: studio-pulse 1.4s ease-in-out infinite;
 }
+.studio-pill.is-error {
+  border-color: rgb(209 77 59 / 0.55);
+  background: var(--danger-soft);
+}
 .studio-pill.is-error .studio-dot {
   background: #d14d3b;
-}
-.studio-pill.is-error {
-  border-color: rgb(209 77 59 / 0.4);
-  color: var(--text);
 }
 @keyframes studio-pulse {
   50% {
@@ -144,17 +226,60 @@ body {
   }
 }
 
-.brand {
-  margin: 0;
-  font-family: var(--reading-font);
-  font-weight: 600;
-  font-size: 1.7rem;
-  letter-spacing: 0.01em;
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  min-width: 36px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 500;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: border-color 0.15s, color 0.15s, background-color 0.15s, transform 0.1s;
+}
+.icon-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.icon-btn:active {
+  transform: scale(0.97);
+}
+.icon-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text);
+}
+.icon-btn svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+
+#theme-button svg {
+  display: none;
+}
+#theme-button[data-theme='auto'] .theme-icon-auto,
+#theme-button[data-theme='light'] .theme-icon-light,
+#theme-button[data-theme='dark'] .theme-icon-dark {
+  display: block;
 }
 
 .engine-status {
   margin: 0;
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   color: var(--muted);
 }
 
@@ -162,9 +287,9 @@ body {
 
 .page {
   width: 100%;
-  max-width: 760px;
+  max-width: 780px;
   margin: 0 auto;
-  padding: 8px 16px 24px;
+  padding: 6px 16px 24px;
   flex: 1;
   display: flex;
   flex-direction: column;
@@ -174,8 +299,9 @@ body {
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 16px;
+  border-radius: 18px;
+  padding: 18px;
+  box-shadow: var(--card-shadow);
 }
 
 .notice p {
@@ -205,64 +331,226 @@ body {
 .message {
   margin: 0;
   padding: 12px 16px;
-  border-radius: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
   background: var(--danger-soft);
+  font-size: 0.92rem;
 }
 .message.info {
   background: var(--accent-soft);
 }
 .message .button {
-  margin-left: 4px;
+  margin-left: 6px;
+  min-height: 34px;
+  padding: 4px 12px;
+  font-size: 0.86rem;
 }
+
+/* ---- settings sheet ---- */
+
+.prefs:not([open]) {
+  display: none;
+}
+
+.prefs[open] {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 14px 18px 18px;
+  box-shadow: var(--card-shadow);
+  font-size: 0.9rem;
+}
+
+.prefs-bar {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.prefs-bar::-webkit-details-marker {
+  display: none;
+}
+.prefs-title {
+  font-weight: 700;
+  font-size: 1rem;
+}
+.prefs-done {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--accent);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+}
+
+.prefs-section + .prefs-section {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+.prefs-heading {
+  margin: 0 0 8px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.prefs .field {
+  max-width: 440px;
+}
+.prefs p {
+  margin: 6px 0 0;
+  line-height: 1.48;
+}
+.prefs p + .field {
+  margin-top: 14px;
+}
+
+.status-line {
+  color: var(--text);
+  font-weight: 500;
+}
+
+/* Modern pill toggle switch */
+.field.check {
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  font-size: 0.94rem;
+}
+.field.check label {
+  color: var(--text);
+  font-weight: 500;
+  cursor: pointer;
+  flex: 1;
+}
+.field.check input[type='checkbox'] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 44px;
+  height: 26px;
+  border-radius: 999px;
+  background: var(--border);
+  border: 1px solid transparent;
+  cursor: pointer;
+  margin: 0;
+  flex: none;
+  transition: background-color 0.18s ease, border-color 0.18s ease;
+}
+.field.check input[type='checkbox']::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.25);
+  transition: transform 0.18s ease;
+}
+.field.check input[type='checkbox']:checked {
+  background: var(--accent);
+}
+.field.check input[type='checkbox']:checked::after {
+  transform: translateX(18px);
+}
+
+.input-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.prefs .input-group input {
+  flex: 1 1 12rem;
+  min-width: 0;
+  min-height: 40px;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.95rem;
+}
+.input-group .button {
+  min-height: 40px;
+  padding: 6px 12px;
+  font-size: 0.85rem;
+}
+
+/* ---- document card ---- */
 
 .doc {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   flex: 1;
 }
 
 .doc-head {
   display: flex;
   justify-content: space-between;
-  align-items: baseline;
+  align-items: center;
+  gap: 8px;
   font-size: 0.9rem;
 }
 .doc-head label {
   font-weight: 600;
 }
+.word-pill:not(:empty) {
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
 
 textarea,
 .reading {
   width: 100%;
-  min-height: 42vh;
+  min-height: 44vh;
   font-family: var(--reading-font);
   font-size: var(--reading-size);
-  line-height: 1.68;
+  line-height: 1.72;
   color: var(--text);
 }
 
 textarea {
   resize: vertical;
-  padding: 12px;
+  padding: 14px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   background: var(--bg);
+  transition: border-color 0.15s;
+}
+textarea:focus {
+  border-color: var(--accent);
 }
 
 .reading {
-  padding: 4px 2px;
+  padding: 6px 4px;
   overflow-wrap: anywhere;
 }
 .reading p {
-  margin: 0 0 1em;
+  margin: 0 0 1.05em;
   content-visibility: auto;
   contain-intrinsic-size: auto 4.5em;
 }
 
 .sentence {
   cursor: pointer;
-  border-radius: 4px;
+  border-radius: 5px;
   padding: 1px 0;
   transition: background-color 0.2s;
   -webkit-box-decoration-break: clone;
@@ -282,30 +570,61 @@ textarea {
   align-items: center;
   gap: 8px;
   justify-content: flex-end;
+  padding-top: 2px;
 }
 .chapter-select {
   margin-right: auto;
   flex: 1 1 12rem;
   max-width: 320px;
-  font-size: 0.9rem;
+  font-size: 0.88rem;
 }
 .font-controls {
   display: inline-flex;
-  gap: 4px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface-2);
 }
 .font-controls .button {
   min-height: 36px;
-  padding: 4px 10px;
-  font-size: 0.85rem;
+  padding: 4px 12px;
+  font-size: 0.84rem;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+.font-controls .button + .button {
+  border-left: 1px solid var(--border);
 }
 
-/* ---- sources: Open PDF and Read a link above the text box ---- */
+/* ---- sources: Open PDF, Open EPUB, Read a link ---- */
 
 .sources {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+.source-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: var(--surface-2);
+  border-color: transparent;
+  font-size: 0.88rem;
+  font-weight: 500;
+  min-height: 38px;
+  padding: 6px 13px;
+}
+.source-btn svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
 }
 .source-status {
   display: flex;
@@ -326,12 +645,16 @@ textarea.drop-target {
   flex-basis: 100%;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   font-size: 0.85rem;
   min-width: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-2);
 }
 .link-form label {
   color: var(--muted);
+  font-weight: 500;
 }
 .link-row {
   display: flex;
@@ -342,10 +665,10 @@ textarea.drop-target {
   flex: 1 1 14rem;
   min-width: 0;
   min-height: 40px;
-  padding: 6px 10px;
+  padding: 6px 12px;
   border: 1px solid var(--border);
   border-radius: 10px;
-  background: var(--bg);
+  background: var(--surface);
   color: var(--text);
   font: inherit;
   font-size: 1rem; /* 16 px or more, or phones zoom in when it is tapped */
@@ -358,17 +681,29 @@ textarea.drop-target {
 
 .button {
   font: inherit;
-  font-size: 0.95rem;
-  min-height: 40px;
+  font-size: 0.92rem;
+  min-height: 38px;
   padding: 6px 14px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
   cursor: pointer;
+  touch-action: manipulation;
+  transition: border-color 0.15s, background-color 0.15s, transform 0.1s;
 }
 .button:hover:not(:disabled) {
   border-color: var(--accent);
+}
+.button:active:not(:disabled) {
+  transform: scale(0.98);
+}
+.button.subtle {
+  background: var(--surface-2);
+  border-color: transparent;
+  min-height: 36px;
+  padding: 5px 12px;
+  font-size: 0.86rem;
 }
 .button.primary {
   background: var(--accent);
@@ -376,14 +711,18 @@ textarea.drop-target {
   color: var(--accent-text);
   font-weight: 600;
 }
+.button.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
 .button:disabled {
-  opacity: 0.5;
+  opacity: 0.48;
   cursor: default;
 }
 
 .round {
-  width: 48px;
-  height: 48px;
+  width: 46px;
+  height: 46px;
   border-radius: 50%;
   border: 1px solid var(--border);
   background: var(--surface);
@@ -392,13 +731,18 @@ textarea.drop-target {
   place-items: center;
   cursor: pointer;
   padding: 0;
+  touch-action: manipulation; /* no double-tap zoom when tapping quickly */
+  transition: border-color 0.15s, background-color 0.15s, transform 0.1s;
 }
 .round:hover:not(:disabled) {
   border-color: var(--accent);
 }
+.round:active:not(:disabled) {
+  transform: scale(0.94);
+}
 .round svg {
-  width: 22px;
-  height: 22px;
+  width: 21px;
+  height: 21px;
   fill: currentColor;
   stroke: currentColor;
   stroke-width: 2;
@@ -411,15 +755,20 @@ textarea.drop-target {
   font-variant-numeric: tabular-nums;
 }
 .round.big {
-  width: 64px;
-  height: 64px;
+  width: 62px;
+  height: 62px;
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-text);
+  box-shadow: var(--play-shadow);
+}
+.round.big:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 .round.big svg {
-  width: 28px;
-  height: 28px;
+  width: 27px;
+  height: 27px;
 }
 .round .icon-pause {
   stroke-width: 3.2;
@@ -430,9 +779,6 @@ textarea.drop-target {
 }
 .round.is-playing .icon-pause {
   display: block;
-}
-.round {
-  touch-action: manipulation; /* no double-tap zoom when tapping quickly */
 }
 
 /* The ring around Play that fills while waiting for the sound (src/ui/ring.js).
@@ -489,23 +835,25 @@ textarea.drop-target {
   }
 }
 
-/* ---- player (sticks to the bottom of the screen) ---- */
+/* ---- player dock (sticks to the bottom of the screen) ---- */
 
 .player {
   position: sticky;
   bottom: 0;
-  background: var(--surface);
+  background: var(--dock-bg);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   border-top: 1px solid var(--border);
   box-shadow: var(--shadow);
   padding: 12px max(16px, env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
-  z-index: 1;
+  z-index: 2;
 }
 
 .player-inner {
-  max-width: 760px;
+  max-width: 780px;
   margin: 0 auto;
   display: grid;
-  gap: 12px;
+  gap: 10px;
 }
 
 .follow-pill {
@@ -561,7 +909,8 @@ textarea.drop-target {
   justify-content: space-between;
   gap: 8px;
   margin-top: 6px;
-  font-size: 0.85rem;
+  font-size: 0.84rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .controls {
@@ -575,7 +924,7 @@ textarea.drop-target {
   display: flex;
   justify-content: center;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
 }
 
 /* The "Voice & speed" button only exists on phones (see below). */
@@ -602,7 +951,7 @@ textarea.drop-target {
   min-height: 28px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  background: var(--bg);
+  background: var(--surface-2);
   color: var(--muted);
   cursor: pointer;
 }
@@ -638,94 +987,65 @@ textarea.drop-target {
 
 select {
   font: inherit;
-  font-size: 0.95rem;
+  font-size: 0.94rem;
   min-height: 40px;
   padding: 6px 10px;
   border-radius: 10px;
   border: 1px solid var(--border);
-  background: var(--bg);
+  background: var(--surface-2);
   color: var(--text);
   width: 100%;
 }
 
 input[type='range'] {
   width: 100%;
-  min-height: 40px;
+  min-height: 36px;
   accent-color: var(--accent);
   margin: 0;
-}
-
-/* ---- settings disclosure ---- */
-
-.prefs {
-  font-size: 0.9rem;
-}
-.prefs summary {
-  cursor: pointer;
-  color: var(--muted);
-  min-height: 44px;
-  display: inline-flex;
-  align-items: center;
-}
-.prefs[open] {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 4px 16px 12px;
-}
-.prefs .field {
-  max-width: 340px;
-}
-.prefs p {
-  margin: 8px 0 0;
-}
-/* A checkbox with its label beside it (the label is the tap target too). */
-.field.check {
-  flex-direction: row;
-  align-items: center;
-  gap: 8px;
-  min-height: 44px;
-  font-size: 0.9rem;
-}
-.field.check label {
-  color: var(--text);
-  cursor: pointer;
-}
-.field.check input {
-  width: 20px;
-  height: 20px;
-  margin: 0;
-  accent-color: var(--accent);
-}
-.prefs p + .field {
-  margin-top: 12px;
-}
-.prefs input[type='password'] {
-  width: 100%;
-  min-height: 40px;
-  padding: 6px 10px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface);
-  color: var(--text);
-  font: inherit;
 }
 
 .foot {
   text-align: center;
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   color: var(--muted);
-  padding: 4px 0 0;
+  padding: 2px 0 0;
 }
 
-@media (max-width: 560px) {
-  /* Phone: a compact player so the text stays the main thing on screen.
-     One row of controls; voice, tempo and download fold away behind a button. */
+@media (max-width: 600px) {
+  /* Phone: compact app bar and player dock so reading text stays front and center. */
   .top {
-    padding: 12px 16px 4px;
+    padding: 12px 14px 4px;
+  }
+  .brand-mark {
+    width: 24px;
+    height: 24px;
   }
   .brand {
-    font-size: 1.4rem;
+    font-size: 1.32rem;
+  }
+  .top-actions {
+    gap: 6px;
+  }
+  .studio-pill {
+    min-height: 38px;
+    padding: 5px 11px;
+    font-size: 0.8rem;
+  }
+  .icon-btn {
+    min-height: 38px;
+    min-width: 38px;
+    padding: 5px 9px;
+  }
+  #settings-button .btn-label,
+  #theme-button .btn-label {
+    display: none;
+  }
+  .page {
+    padding: 4px 12px 18px;
+  }
+  .card {
+    padding: 14px;
+    border-radius: 16px;
   }
   .player {
     padding-top: 8px;
@@ -736,7 +1056,7 @@ input[type='range'] {
   }
   .progress-text {
     margin-top: 4px;
-    font-size: 0.8rem;
+    font-size: 0.78rem;
   }
   .controls {
     justify-content: space-between;
@@ -759,12 +1079,13 @@ input[type='range'] {
   }
   .more {
     display: block;
-    min-height: 44px;
+    min-height: 42px;
     max-width: 42%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 0.85rem;
+    font-size: 0.82rem;
+    padding: 6px 11px;
   }
   .settings {
     display: none;
@@ -788,12 +1109,12 @@ input[type='range'] {
     gap: 8px;
   }
   .download .button {
-    min-height: 44px;
-    font-size: 0.9rem;
+    min-height: 42px;
+    font-size: 0.88rem;
   }
   select,
   input[type='range'] {
-    min-height: 44px;
+    min-height: 42px;
   }
   textarea,
   .reading {

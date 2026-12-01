@@ -4,20 +4,59 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f6f3ed" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0f1412" media="(prefers-color-scheme: dark)" />
     <title>Hearshot</title>
     <!-- Lets the voice use several CPU cores on hosts that cannot send the
          cross-origin isolation headers themselves (for example GitHub Pages). -->
     <script src="coi-serviceworker.js"></script>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232f6f5e'/%3E%3Cpath d='M10 12v8M14 9v14M18 12v8M22 14v4' stroke='white' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E" />
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="icon-192.png" />
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
   </head>
   <body>
     <header class="top">
-      <div class="brand-row">
-        <h1 class="brand">Hearshot</h1>
-        <button id="studio-pill" class="studio-pill" type="button" hidden>
-          <span class="studio-dot" aria-hidden="true"></span>
-          <span id="studio-pill-text"></span>
-        </button>
+      <div class="top-bar">
+        <div class="brand-row">
+          <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+            <rect width="32" height="32" rx="9" fill="currentColor" class="brand-mark-bg" />
+            <path d="M10 12v8M14 9v14M18 12v8M22 14v4" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" />
+          </svg>
+          <h1 class="brand">Hearshot</h1>
+        </div>
+        <div class="top-actions">
+          <button id="studio-pill" class="studio-pill is-off" type="button" aria-pressed="false" title="Activate Studio voice">
+            <span class="studio-dot" aria-hidden="true"></span>
+            <span id="studio-pill-text">Studio voice</span>
+          </button>
+          <button id="install-button" class="icon-btn" type="button" hidden title="Install Hearshot app">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 4v11m0 0-4-4m4 4 4-4M5 19h14" />
+            </svg>
+            <span class="btn-label">Install</span>
+          </button>
+          <button id="theme-button" class="icon-btn" type="button" data-theme="auto" aria-label="Theme: Auto (follow system)" title="Theme: Auto (follow system)">
+            <svg class="theme-icon-auto" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="8" />
+              <path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor" stroke="none" />
+            </svg>
+            <svg class="theme-icon-light" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="4.5" />
+              <path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6" />
+            </svg>
+            <svg class="theme-icon-dark" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M20 14.5A8.2 8.2 0 0 1 9.5 4a8.2 8.2 0 1 0 10.5 10.5Z" />
+            </svg>
+            <span class="btn-label theme-label">Auto</span>
+          </button>
+          <button id="settings-button" class="icon-btn" type="button" aria-expanded="false" aria-controls="prefs-panel" aria-label="Settings" title="Settings">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z" />
+              <path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3H9a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8V9a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1Z" />
+            </svg>
+            <span class="btn-label">Settings</span>
+          </button>
+        </div>
       </div>
       <p id="engine-status" class="engine-status">Checking this browser…</p>
     </header>
@@ -33,84 +72,117 @@
 
       <p id="message" class="message" role="status" hidden></p>
 
-      <details class="prefs">
-        <summary>Settings</summary>
-        <div class="field check">
-          <input id="expressive" type="checkbox" checked aria-describedby="expressive-help" />
-          <label for="expressive">Expressive reading</label>
-        </div>
-        <p id="expressive-help" class="muted small">
-          Quoted speech is read the way the text describes it: whispered, raised or slower, and German or
-          Spanish words and phrases with German or Spanish sounds. Off: everything is read as plain narration.
-          Money, times and dates are read in their spoken form either way (“€2.5 million” as “2.5 million euros”).
-        </p>
-        <div class="field check">
-          <input id="studio" type="checkbox" aria-describedby="studio-help" />
-          <label for="studio">Studio voice</label>
-        </div>
-        <div id="studio-setup" class="field" hidden>
-          <label for="studio-link">Studio link</label>
-          <input id="studio-link" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your studio link here" />
-        </div>
-        <p id="studio-status" class="muted small" role="status" hidden></p>
-        <p id="studio-help" class="muted small">
-          An acted voice (frightened, delighted, urgent) made on your own cloud machine instead of on this
-          device. Needs your private studio link, which stays in this browser only. The studio starts when
-          you open the app (about 2 to 5 minutes), so it is usually ready by the time you press Play; until
-          then, and whenever a sentence is late, the voice on this device reads. It stays ready for 45 minutes
-          after the last sentence. Opening the app uses a little of the owner’s Colab units, even if you do not
-          listen. With the switch off, nothing leaves this device, except a link you ask Hearshot to read.
-        </p>
-        <div id="studio-only-field" class="field check" hidden>
-          <input id="studio-only" type="checkbox" aria-describedby="studio-only-help" />
-          <label for="studio-only">Studio only</label>
-        </div>
-        <p id="studio-only-help" class="muted small" hidden>
-          Saves this device’s power and memory by not using its own voice at all; nothing plays until the
-          studio is ready (about 2 to 5 minutes after you open the app), and it needs a connection.
-        </p>
-        <div class="field">
-          <label for="mode">Voice engine</label>
-          <select id="mode">
-            <option value="auto">Automatic</option>
-            <option value="webgpu">Graphics chip (WebGPU)</option>
-            <option value="webgpu-fp16">Graphics chip, smaller model (fp16, experimental)</option>
-            <option value="wasm">Standard (WebAssembly)</option>
-          </select>
-        </div>
-        <p id="mode-help" class="muted small">
-          Automatic uses the standard engine on phones and tablets (faster to stay responsive and half the
-          memory), and the graphics chip on computers that offer it. Each needs its own one-time download
-          (about 326 MB for the graphics chip, 163 MB for its smaller experimental model, 177 MB for
-          standard); all stay saved, so you can switch back and forth to compare. If the graphics chip
-          produces faulty audio, Hearshot switches to standard by itself.
-        </p>
-        <div id="wake-lock-field" class="field check" hidden>
-          <input id="wake-lock" type="checkbox" checked aria-describedby="wake-lock-help" />
-          <label for="wake-lock">Keep screen awake while playing</label>
-        </div>
-        <p id="wake-lock-help" class="muted small" hidden>
-          Prevents the phone from locking mid-chapter, which can pause browser audio.
-        </p>
+      <details id="prefs-panel" class="prefs">
+        <summary class="prefs-bar">
+          <span class="prefs-title">Settings</span>
+          <span class="prefs-done">Done</span>
+        </summary>
+
+        <section class="prefs-section" aria-label="Studio voice settings">
+          <h2 class="prefs-heading">Studio voice</h2>
+          <div class="field check">
+            <input id="studio" type="checkbox" aria-describedby="studio-help" />
+            <label for="studio">Studio voice</label>
+          </div>
+          <div id="studio-setup" class="field" hidden>
+            <label for="studio-link">Studio link</label>
+            <div class="input-group">
+              <input id="studio-link" type="password" autocomplete="off" spellcheck="false" placeholder="https://your-studio/#key" />
+              <button id="studio-link-toggle" class="button subtle" type="button" aria-pressed="false" aria-label="Show studio link">Show</button>
+              <button id="studio-connect" class="button primary" type="button">Connect</button>
+            </div>
+          </div>
+          <p id="studio-status" class="muted small status-line" role="status" hidden></p>
+          <p id="studio-help" class="muted small">
+            An acted voice (frightened, delighted, urgent) made on your own cloud machine instead of on this
+            device. Needs your private studio link, which stays in this browser only. The studio starts when
+            you open the app (about 2 to 5 minutes), so it is usually ready by the time you press Play; until
+            then, and whenever a sentence is late, the voice on this device reads. It stays ready for 45 minutes
+            after the last sentence. Opening the app uses a little of the owner’s Colab units, even if you do not
+            listen. With the switch off, nothing leaves this device, except a link you ask Hearshot to read.
+          </p>
+          <div id="studio-only-field" class="field check" hidden>
+            <input id="studio-only" type="checkbox" aria-describedby="studio-only-help" />
+            <label for="studio-only">Studio only</label>
+          </div>
+          <p id="studio-only-help" class="muted small" hidden>
+            Saves this device’s power and memory by not using its own voice at all; nothing plays until the
+            studio is ready (about 2 to 5 minutes after you open the app), and it needs a connection.
+          </p>
+        </section>
+
+        <section class="prefs-section" aria-label="Voice and playback settings">
+          <h2 class="prefs-heading">Voice &amp; playback</h2>
+          <div class="field check">
+            <input id="expressive" type="checkbox" checked aria-describedby="expressive-help" />
+            <label for="expressive">Expressive reading</label>
+          </div>
+          <p id="expressive-help" class="muted small">
+            Quoted speech is read the way the text describes it: whispered, raised or slower, and German or
+            Spanish words and phrases with German or Spanish sounds. Off: everything is read as plain narration.
+            Money, times and dates are read in their spoken form either way (“€2.5 million” as “2.5 million euros”).
+          </p>
+          <div id="wake-lock-field" class="field check" hidden>
+            <input id="wake-lock" type="checkbox" checked aria-describedby="wake-lock-help" />
+            <label for="wake-lock">Keep screen awake while playing</label>
+          </div>
+          <p id="wake-lock-help" class="muted small" hidden>
+            Prevents the phone from locking mid-chapter, which can pause browser audio.
+          </p>
+          <div class="field">
+            <label for="mode">Voice engine</label>
+            <select id="mode">
+              <option value="auto">Automatic</option>
+              <option value="webgpu">Graphics chip (WebGPU)</option>
+              <option value="webgpu-fp16">Graphics chip, smaller model (fp16, experimental)</option>
+              <option value="wasm">Standard (WebAssembly)</option>
+            </select>
+          </div>
+          <p id="mode-help" class="muted small">
+            Automatic uses the standard engine on phones and tablets (faster to stay responsive and half the
+            memory), and the graphics chip on computers that offer it. Each needs its own one-time download
+            (about 326 MB for the graphics chip, 163 MB for its smaller experimental model, 177 MB for
+            standard); all stay saved, so you can switch back and forth to compare. If the graphics chip
+            produces faulty audio, Hearshot switches to standard by itself.
+          </p>
+        </section>
       </details>
 
       <section class="card doc" aria-label="Text">
         <div class="doc-head">
           <label id="text-label" for="text">Text to read</label>
-          <span id="word-count" class="muted"></span>
+          <span id="word-count" class="word-pill muted"></span>
         </div>
         <!-- ==== Sources: other ways to fill the text box (each needs only to produce text). ==== -->
         <div id="sources" class="sources">
           <!-- Open PDF (src/pdf/): read on this device; the file never leaves it. -->
-          <button id="pdf-button" class="button" type="button" aria-describedby="pdf-help">Open PDF</button>
+          <button id="pdf-button" class="button source-btn" type="button" aria-describedby="pdf-help">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+              <path d="M14 3v5h5M9 13h6M9 17h4" />
+            </svg>
+            <span>Open PDF</span>
+          </button>
           <input id="pdf-file" class="visually-hidden" type="file" accept=".pdf,application/pdf" tabindex="-1" aria-hidden="true" />
           <span id="pdf-help" class="visually-hidden">Reads the text of a PDF into the text box. The file stays on this device.</span>
           <!-- Open EPUB (src/epub/): read on this device; the file never leaves it. -->
-          <button id="epub-button" class="button" type="button" aria-describedby="epub-help">Open EPUB</button>
+          <button id="epub-button" class="button source-btn" type="button" aria-describedby="epub-help">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21z" />
+              <path d="M4 5.5V21m2.5-2H20" />
+            </svg>
+            <span>Open EPUB</span>
+          </button>
           <input id="epub-file" class="visually-hidden" type="file" accept=".epub,application/epub+zip" tabindex="-1" aria-hidden="true" />
           <span id="epub-help" class="visually-hidden">Reads the text of an EPUB book into the text box. The file stays on this device.</span>
           <!-- Read a link (src/link/): your own helper server fetches the page; the article is picked out on this device. -->
-          <button id="link-button" class="button" type="button" aria-expanded="false" aria-controls="link-form">Read a link</button>
+          <button id="link-button" class="button source-btn" type="button" aria-expanded="false" aria-controls="link-form">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.5 1.5" />
+              <path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.5-1.5" />
+            </svg>
+            <span>Read a link</span>
+          </button>
           <!-- One line for whichever source is at work (a PDF, an EPUB or a link), with its Cancel. -->
           <div id="source-status" class="source-status" hidden>
             <span id="source-status-text" class="muted small" role="status" aria-live="polite"></span>
@@ -129,7 +201,7 @@
           </form>
         </div>
         <!-- ==== end of sources ==== -->
-        <textarea id="text" spellcheck="false" placeholder="Paste or type anything here, then press Play."></textarea>
+        <textarea id="text" spellcheck="false" placeholder="Paste, type, or drop a PDF / EPUB here, then press Play."></textarea>
         <div id="reading" class="reading" hidden aria-labelledby="text-label"></div>
         <div class="doc-actions">
           <select id="chapter-select" class="chapter-select" aria-label="Jump to chapter" hidden></select>
@@ -137,13 +209,13 @@
             <button id="font-smaller" class="button" type="button" aria-label="Smaller text" title="Smaller text">A−</button>
             <button id="font-larger" class="button" type="button" aria-label="Larger text" title="Larger text">A+</button>
           </div>
-          <button id="stop-button" class="button" type="button" aria-label="Restart from beginning" title="Restart from beginning">Restart</button>
-          <button id="edit-button" class="button" type="button" hidden>Edit text</button>
-          <button id="clear-button" class="button" type="button">Clear</button>
+          <button id="stop-button" class="button subtle" type="button" aria-label="Restart from beginning" title="Restart from beginning">Restart</button>
+          <button id="edit-button" class="button subtle" type="button" hidden>Edit text</button>
+          <button id="clear-button" class="button subtle" type="button">Clear</button>
         </div>
       </section>
 
-      <footer class="foot">Voices: Kokoro (open source, Apache 2.0)</footer>
+      <footer class="foot">Voices: Kokoro (open source, Apache 2.0) · On-device speech</footer>
     </main>
 
     <section class="player" aria-label="Player">

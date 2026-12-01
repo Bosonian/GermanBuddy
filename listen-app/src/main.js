@@ -19,12 +19,18 @@ import {
 } from './ui/ux.js';
 import { createSessionStore } from './ui/session.js';
 import { Studio, parseLink } from './studio/studio.js';
+import { syncStudioButton, handleStudioButtonClick, cleanStudioLink, studioUnsetMessage } from './ui/studio-button.js';
+import { nextTheme, applyTheme } from './ui/theme.js';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
   engineStatus: $('engine-status'),
   studioPill: $('studio-pill'),
   studioPillText: $('studio-pill-text'),
+  installButton: $('install-button'),
+  themeButton: $('theme-button'),
+  settingsButton: $('settings-button'),
+  prefsPanel: $('prefs-panel'),
   modelCard: $('model-card'),
   modelText: $('model-text'),
   modelProgressWrap: $('model-progress-wrap'),
@@ -73,6 +79,8 @@ const ui = {
   studio: $('studio'),
   studioSetup: $('studio-setup'),
   studioLink: $('studio-link'),
+  studioLinkToggle: $('studio-link-toggle'),
+  studioConnect: $('studio-connect'),
   studioStatus: $('studio-status'),
   studioOnly: $('studio-only'),
   studioOnlyField: $('studio-only-field'),
@@ -866,7 +874,8 @@ function showStudioLinkField() {
   hideMessage();
   linkFieldWanted = true;
   ui.studioSetup.hidden = false;
-  document.querySelector('details.prefs').open = true;
+  if (ui.prefsPanel) ui.prefsPanel.open = true;
+  syncSettingsButton();
   ui.studioLink.focus();
 }
 
@@ -1157,46 +1166,45 @@ function updateStudio() {
   ui.studioOnlyField.hidden = ui.studioOnlyHelp.hidden = !on;
   const made = reader.studioCount;
 
-  // Header status pill is visible whenever Studio voice is enabled (hybrid or Studio-only).
-  ui.studioPill.hidden = !on;
-  if (on) {
-    const trouble = studio.state === 'error' || (studio.state === 'ready' && Boolean(studio.note));
-    ui.studioPill.classList.toggle('is-ready', studio.state === 'ready' && !studio.note);
-    ui.studioPill.classList.toggle('is-starting', studio.state === 'starting');
-    ui.studioPill.classList.toggle('is-error', trouble);
-    ui.studioPill.classList.toggle('is-idle', studio.state === 'idle' || studio.state === 'unset');
-    let pillText;
-    if (trouble) pillText = 'Studio · Retry';
-    else if (studio.state === 'ready') pillText = made ? `Studio · ${made}/${reader.sentences.length}` : 'Studio · Ready';
-    else if (studio.state === 'starting') pillText = 'Studio · Starting…';
-    else if (studio.state === 'unset') pillText = 'Studio · Set link';
-    else pillText = 'Studio · Idle';
-    setText(ui.studioPillText, pillText);
-  }
+  // Header activation/status button stays visible at all times.
+  syncStudioButton(ui.studioPill, ui.studioPillText, {
+    on,
+    state: studio.state,
+    note: studio.note,
+    made,
+    total: reader.sentences.length,
+  });
 
+  const fallbackText = studio.state === 'unset' ? studioUnsetMessage(ui.studioLink.value, parseLink) : STUDIO_TEXT[studio.state] ?? '';
   if (studioOnly) {
     const skipped = reader.studioSkipped;
     const passed = skipped ? ` · ${skipped} skipped (the studio could not make ${skipped === 1 ? 'it' : 'them'})` : '';
     const ready = `Studio voice ready · ${made} of ${reader.sentences.length} sentences acted${passed}`;
-    ui.studioStatus.textContent = studio.note ? studio.note + ONLY_HINT : studio.state === 'ready' ? ready : STUDIO_ONLY_TEXT[studio.state] ?? STUDIO_TEXT[studio.state] ?? '';
+    ui.studioStatus.textContent = studio.note ? studio.note + ONLY_HINT : studio.state === 'ready' ? ready : STUDIO_ONLY_TEXT[studio.state] ?? fallbackText;
     return;
   }
   const ready = made ? `Studio voice ready · ${made} of ${reader.sentences.length} sentences acted` : 'Studio voice ready.';
-  ui.studioStatus.textContent = studio.note || (studio.state === 'ready' ? ready : STUDIO_TEXT[studio.state] ?? '');
+  ui.studioStatus.textContent = studio.note || (studio.state === 'ready' ? ready : fallbackText);
 }
 
 ui.studioPill.addEventListener('click', () => {
-  if (studio.state === 'error' || studio.state === 'idle' || (studio.state === 'ready' && studio.note)) {
-    studio.retry();
-    return;
-  }
-  const prefs = document.querySelector('details.prefs');
-  if (prefs) {
-    prefs.open = true;
-    prefs.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  }
-  if (studio.state === 'unset') ui.studioLink.focus();
-  else ui.studioOnly.focus();
+  handleStudioButtonClick({
+    on: ui.studio.checked,
+    studio,
+    activate: () => {
+      ui.studio.checked = true;
+      settings.set('studio', 'on');
+      warmOrRetryStudio();
+      updateProgress();
+    },
+    openSettings: (target) => {
+      if (ui.prefsPanel) ui.prefsPanel.open = true;
+      syncSettingsButton();
+      const focusEl = target === 'link' ? ui.studioLink : ui.studio;
+      focusEl?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+      focusEl?.focus?.();
+    },
+  });
 });
 
 // "Studio only" (off unless switched on): the voice on this device is not used
@@ -1235,6 +1243,29 @@ function configureStudio(warm = false) {
 ui.studio.checked = settings.get('studio', 'off') === 'on';
 ui.studioLink.value = settings.get('studioLink', '');
 ui.studioOnly.checked = settings.get('studioOnly', 'off') === 'on';
+function warmOrRetryStudio({ retryError = false } = {}) {
+  const warmBefore = studio.warmUps;
+  configureStudio(true);
+  if (studio.warmUps === warmBefore && ui.studio.checked && (studio.state === 'idle' || (retryError && studio.state === 'error'))) {
+    studio.retry();
+  }
+}
+
+let lastStudioLink = cleanStudioLink(ui.studioLink.value);
+function applyStudioLink({ force = false } = {}) {
+  const val = cleanStudioLink(ui.studioLink.value);
+  if (!force && val === lastStudioLink) return;
+  lastStudioLink = val;
+  ui.studioLink.value = val;
+  settings.set('studioLink', val);
+  if (force && val) {
+    ui.studio.checked = true;
+    settings.set('studio', 'on');
+  }
+  if (force) warmOrRetryStudio({ retryError: true });
+  else configureStudio(true);
+  updateProgress();
+}
 ui.studioOnly.addEventListener('change', () => {
   settings.set('studioOnly', ui.studioOnly.checked ? 'on' : 'off');
   applyStudioOnly();
@@ -1243,26 +1274,76 @@ ui.studioOnly.addEventListener('change', () => {
 });
 ui.studio.addEventListener('change', () => {
   settings.set('studio', ui.studio.checked ? 'on' : 'off');
-  configureStudio(true);
+  warmOrRetryStudio();
   updateProgress();
 });
-ui.studioLink.addEventListener('change', () => {
-  settings.set('studioLink', ui.studioLink.value.trim());
-  configureStudio(true);
-  updateProgress();
+ui.studioLink.addEventListener('change', () => applyStudioLink());
+ui.studioLink.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  applyStudioLink({ force: true });
+});
+ui.studioLink.addEventListener('input', (event) => {
+  const cleaned = cleanStudioLink(ui.studioLink.value);
+  if (event.inputType === 'insertFromPaste' || !cleaned) applyStudioLink();
+});
+ui.studioConnect?.addEventListener('click', () => applyStudioLink({ force: true }));
+ui.studioLinkToggle?.addEventListener('click', () => {
+  const show = ui.studioLink.type === 'password';
+  ui.studioLink.type = show ? 'text' : 'password';
+  ui.studioLinkToggle.textContent = show ? 'Hide' : 'Show';
+  ui.studioLinkToggle.setAttribute('aria-pressed', String(show));
+  ui.studioLinkToggle.setAttribute('aria-label', show ? 'Hide studio link' : 'Show studio link');
+});
+
+// ---- header theme, settings sheet, and PWA install --------------------------
+
+let currentTheme = applyTheme(document.documentElement, ui.themeButton, settings.get('theme', 'auto'));
+ui.themeButton?.addEventListener('click', () => {
+  currentTheme = applyTheme(document.documentElement, ui.themeButton, nextTheme(currentTheme));
+  settings.set('theme', currentTheme);
+});
+
+function syncSettingsButton() {
+  const open = Boolean(ui.prefsPanel?.open);
+  ui.settingsButton?.setAttribute('aria-expanded', String(open));
+  ui.settingsButton?.classList.toggle('is-active', open);
+}
+ui.settingsButton?.addEventListener('click', () => {
+  if (!ui.prefsPanel) return;
+  ui.prefsPanel.open = !ui.prefsPanel.open;
+  syncSettingsButton();
+});
+ui.prefsPanel?.addEventListener('toggle', syncSettingsButton);
+syncSettingsButton();
+
+let deferredInstallPrompt = null;
+window.addEventListener('beforeinstallprompt', (event) => {
+  event.preventDefault();
+  deferredInstallPrompt = event;
+  if (ui.installButton) ui.installButton.hidden = false;
+});
+ui.installButton?.addEventListener('click', async () => {
+  if (!deferredInstallPrompt) return;
+  const prompt = deferredInstallPrompt;
+  deferredInstallPrompt = null;
+  if (ui.installButton) ui.installButton.hidden = true;
+  try {
+    await prompt.prompt();
+    await prompt.userChoice;
+  } catch {
+    /* install prompt dismissed or unavailable */
+  }
+});
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  if (ui.installButton) ui.installButton.hidden = true;
 });
 studio.addEventListener('change', () => {
   updateStudio();
   updateProgress();
 });
 reader.addEventListener('generated', updateStudio);
-
-const savedVoice = settings.get('voice', DEFAULT_VOICE);
-ui.voice.value = ALL_VOICES.includes(savedVoice) ? savedVoice : DEFAULT_VOICE;
-applyStudioOnly(); // before the voice is set, so "Studio only" fetches nothing for the device's voice
-reader.setVoice(ui.voice.value);
-configureStudio(true); // the page opened: warm the studio up if it is on and has a link
-setTempo(settings.get('tempo', 1));
 
 // ---- download --------------------------------------------------------------
 
@@ -1595,6 +1676,12 @@ async function checkResumeSession() {
   ui.message.append(' ', dismiss);
 }
 
+const savedVoice = settings.get('voice', DEFAULT_VOICE);
+ui.voice.value = ALL_VOICES.includes(savedVoice) ? savedVoice : DEFAULT_VOICE;
+applyStudioOnly(); // before the voice is set, so "Studio only" fetches nothing for the device's voice
+reader.setVoice(ui.voice.value);
+configureStudio(true); // the page opened: warm the studio up if it is on and has a link
+setTempo(settings.get('tempo', 1));
 updateWordCount();
 updateState();
 checkModel();
